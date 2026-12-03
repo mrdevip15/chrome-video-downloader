@@ -164,6 +164,27 @@ class App:
         self.checks = checks
         self.last_check = time.time()
 
+    # ---------------------------------------------------------------- my learning
+    def my_courses(self) -> list[dict]:
+        if not self.ck:
+            return []
+        out: list[dict] = []
+        path = "/users/me/subscribed-courses/?" + "page_size=50&fields[course]=id,title,url,is_paid"
+        guard = 0
+        while path and guard < 20:
+            try:
+                data = cli.api_get(path, self.ck)
+            except Exception as exc:
+                self.log(f"my learning failed: {exc}")
+                break
+            for c in data.get("results") or []:
+                out.append({"id": str(c.get("id")), "title": c.get("title") or "untitled",
+                            "url": c.get("url") or "", "paid": bool(c.get("is_paid"))})
+            nxt = data.get("next") or ""
+            path = nxt[len(cli.ORIGIN + "/api-2.0"):] if nxt.startswith(cli.ORIGIN + "/api-2.0") else ""
+            guard += 1
+        return out
+
     # ---------------------------------------------------------------- course
     def load_course(self, text: str) -> dict:
         if not self.ck:
@@ -328,6 +349,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == "/api/rows":
             self._json(APP.rows_payload())
+            return
+        if url.path == "/api/mycourses":
+            self._json({"courses": APP.my_courses()})
             return
         if url.path == "/api/browse":
             path = parse_qs(url.query).get("path", [""])[0]

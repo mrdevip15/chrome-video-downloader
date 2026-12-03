@@ -343,6 +343,7 @@ def drm_tracks(src: str, stem: str, folder: Path, ck: str, workers: int) -> list
 
 
 SUB_LANGS: set[str] = {"en"}
+WRITE_SRT = True
 
 
 def caption_lang(cap: dict) -> str:
@@ -364,10 +365,22 @@ def save_extras(asset: dict, folder: Path, stem: str, ck: str, langs: set[str] |
         try:
             req = urllib.request.Request(url, headers={"Cookie": ck, "User-Agent": UA,
                                                        "Referer": f"{ORIGIN}/"})
+            vtt = folder / f"{stem}.{lang}.vtt"
             with urllib.request.urlopen(req, timeout=60) as r:
-                (folder / f"{stem}.{lang}.vtt").write_bytes(r.read())
+                vtt.write_bytes(r.read())
             seen.add(lang)
-            saved.append(f"{stem}.{lang}.vtt")
+            saved.append(vtt.name)
+            if WRITE_SRT:
+                srt = vtt.with_suffix(".srt")
+                exe = shutil.which("ffmpeg")
+                if exe:
+                    try:
+                        subprocess.run([exe, "-y", "-loglevel", "error", "-i", str(vtt), str(srt)],
+                                       capture_output=True, timeout=90)
+                        if srt.is_file() and srt.stat().st_size:
+                            saved.append(srt.name)
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -552,6 +565,7 @@ def main() -> int:
                        help="cookie-export JSON to use instead of the saved ~/.udemy-cli/cookies.json")
         if name == "download":
             p.add_argument("--no-captions", action="store_true", help="skip subtitle files")
+            p.add_argument("--no-srt", action="store_true", help="keep VTT only (default: also write .srt)")
             p.add_argument("--subs", default="en",
                            help="caption languages to save, comma separated (default: en; 'all' for every track)")
 
@@ -560,7 +574,8 @@ def main() -> int:
     if args.cmd == "login":
         return save_cookies(args.browser, args.cookies)
 
-    global ORIGIN, API, SUB_LANGS
+    global ORIGIN, API, SUB_LANGS, WRITE_SRT
+    WRITE_SRT = not getattr(args, "no_srt", False)
     if getattr(args, "base", None):
         ORIGIN = args.base.rstrip("/")
         API = f"{ORIGIN}/api-2.0"

@@ -100,6 +100,16 @@
     </div>
 
     <div class="card">
+      <div class="k">My learning</div>
+      <select id="myCourses" onchange="pickCourse(this.value)"
+              style="width:100%;background:#0a0f14;border:1px solid var(--line);color:var(--text);
+                     border-radius:8px;padding:7px;font:inherit">
+        <option value="">— no courses —</option>
+      </select>
+      <button style="margin-top:8px;width:100%" onclick="loadMyCourses()">Refresh my learning</button>
+    </div>
+
+    <div class="card">
       <div class="k">Course</div>
       <div id="courseName" class="mono muted">none</div>
       <div class="row" style="margin-top:6px">
@@ -168,7 +178,7 @@
 <script>
 const $ = (s) => document.querySelector(s);
 let rows = [], rowsById = new Map(), selected = new Set(), loadedCourse = null;
-let pickerCwd = "", pickerParent = "";
+let pickerCwd = "", pickerParent = "", lastSessionUser = "";
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : {
@@ -183,6 +193,12 @@ function pill(state) {
 }
 
 function renderState(s) {
+  if (s.session.user && s.session.user !== lastSessionUser) {
+    lastSessionUser = s.session.user;
+    loadMyCourses();
+  } else if (!s.session.user) {
+    lastSessionUser = "";
+  }
   $("#user").textContent = s.session.user || "not loaded";
   $("#sessPill").className = "pill " + (s.session.ok ? "p-run" : "p-stop");
   $("#sessPill").textContent = s.session.ok ? "OK" : "OFF";
@@ -260,8 +276,27 @@ function toggle(id, on) {
 
 function selectAll(on) {
   selected.clear();
-  if (on) rows.forEach((r) => selected.add(r.id));
+  if (on) {
+    document.querySelectorAll("#rows tr").forEach((tr) => {
+      if (tr.style.display !== "none" && tr.dataset.i) selected.add(rows[+tr.dataset.i].id);
+    });
+  }
   renderRows();
+}
+
+async function loadMyCourses() {
+  const res = await api("/api/mycourses");
+  const list = res.courses || [];
+  const sel = $("#myCourses");
+  sel.innerHTML = `<option value="">— ${list.length ? "pick a course" : "no courses"} —</option>` +
+    list.map((c) => `<option value="${c.id}">${c.paid ? "★ " : ""}${c.title.replace(/</g,"&lt;")}</option>`).join("");
+  $("#progressLabel").textContent = `my learning: ${list.length} course(s)`;
+}
+
+function pickCourse(id) {
+  if (!id) return;
+  $("#courseUrl").value = id;
+  loadCourse();
 }
 
 function applyFilter() {
