@@ -14,3 +14,13 @@ dist/
 # Python artifacts
 __pycache__/
 *.pyc
+.venv/
+
+# DRM material and credentials — never commit
+*.wvd
+*.widevine.json
+*.keys.json
+*.enc.mp4
+*.enc.m4a
+cookies.json
+job.json

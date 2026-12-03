@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'">
+<title>Udemy Downloader</title>
+<style>
+  :root{
+    --bg:#0b0f14; --panel:#10161d; --panel2:#0d1319; --line:#1d2733;
+    --text:#dbe6ef; --muted:#7d8b9a; --accent:#22d3ee;
+    --green:#22c55e; --red:#ef4444; --amber:#f59e0b; --blue:#60a5fa;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+  .app{display:grid;grid-template-columns:290px 1fr;height:100vh;overflow:hidden}
+  aside{border-right:1px solid var(--line);background:var(--panel2);padding:14px;overflow:auto}
+  main{display:flex;flex-direction:column;min-width:0;overflow:hidden}
+  h1{font-size:13px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);
+     margin:0 0 14px;font-weight:600}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 12px;margin-bottom:10px}
+  .card .k{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 0}
+  .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+  .muted{color:var(--muted)}
+  .pill{font-size:10.5px;font-weight:700;letter-spacing:.06em;padding:2px 7px;border-radius:99px;
+        border:1px solid transparent;white-space:nowrap}
+  .p-run{color:#052e16;background:var(--green)}
+  .p-stop{color:#fff;background:var(--red)}
+  .p-unk{color:#3b2503;background:var(--amber)}
+  .p-idle{color:#0b0f14;background:#4b5563}
+  .toolbar{display:flex;gap:8px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line)}
+  input[type=text]{background:#0a0f14;border:1px solid var(--line);color:var(--text);
+                   border-radius:8px;padding:7px 10px;font:inherit;min-width:0}
+  input[type=text]:focus{outline:none;border-color:var(--accent)}
+  button{background:#16222d;border:1px solid #24333f;color:var(--text);border-radius:8px;
+         padding:7px 12px;font:inherit;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:var(--accent);color:#04222a;border-color:var(--accent);font-weight:700}
+  button.ghost{background:transparent}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .grow{flex:1;min-width:0}
+  .listbar{display:flex;gap:8px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);
+           color:var(--muted);font-size:12px}
+  .tablewrap{flex:1;overflow:auto}
+  table{width:100%;border-collapse:collapse}
+  thead th{position:sticky;top:0;background:#0c1218;z-index:2;text-align:left;
+           font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);
+           padding:8px 12px;border-bottom:1px solid var(--line);font-weight:600}
+  tbody td{padding:7px 12px;border-bottom:1px solid #131b23;vertical-align:middle}
+  tbody tr:hover{background:#0f1720}
+  td.t{max-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .badge{font-size:10px;font-weight:700;letter-spacing:.05em;padding:2px 6px;border-radius:5px}
+  .b-drm{background:#3b2a05;color:#fbbf24;border:1px solid #6b4a07}
+  .b-page{background:#0b2a3a;color:#67e8f9;border:1px solid #155e75}
+  .b-plain{background:#151c24;color:#64748b;border:1px solid #1f2a35}
+  .s-ok{color:var(--green)} .s-fail{color:var(--red)} .s-work{color:var(--accent)}
+  footer{border-top:1px solid var(--line);padding:10px 14px;background:var(--panel2)}
+  .bar{height:6px;background:#0a0f14;border:1px solid var(--line);border-radius:99px;overflow:hidden}
+  .bar>div{height:100%;width:0;background:linear-gradient(90deg,#0891b2,#22d3ee);transition:width .3s}
+  pre.logs{margin:8px 0 0;height:92px;overflow:auto;color:#8fa3b5;font-size:11.5px;
+           font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap}
+  .overlay{position:fixed;inset:0;background:#000a;display:none;align-items:center;justify-content:center;z-index:50}
+  .overlay.on{display:flex}
+  .modal{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+         width:min(720px,92vw);max-height:80vh;display:flex;flex-direction:column;overflow:hidden}
+  .modal header{padding:12px 14px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center}
+  .modal .dirs{overflow:auto;flex:1;padding:6px}
+  .dir{padding:7px 10px;border-radius:7px;cursor:pointer;display:flex;gap:8px;align-items:center}
+  .dir:hover{background:#152029}
+  .modal footer{display:flex;justify-content:flex-end;gap:8px}
+  .empty{padding:40px 16px;text-align:center;color:var(--muted)}
+  .count{color:var(--muted)}
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-thumb{background:#1b2733;border-radius:99px}
+  ::-webkit-scrollbar-track{background:transparent}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <h1>Udemy // Downloader</h1>
+
+    <div class="card">
+      <div class="k">Session</div>
+      <div class="row"><span id="user" class="mono">not loaded</span><span id="sessPill" class="pill p-stop">OFF</span></div>
+      <div class="mono muted" id="base" style="margin-top:4px;word-break:break-all">-</div>
+      <div class="row" style="margin-top:8px">
+        <input id="cookiePath" class="mono grow" type="text" placeholder="cookies.json path">
+        <button onclick="setSession()">Load</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="k">Services</div>
+      <div id="checks"></div>
+    </div>
+
+    <div class="card">
+      <div class="k">Course</div>
+      <div id="courseName" class="mono muted">none</div>
+      <div class="row" style="margin-top:6px">
+        <span class="muted">videos</span><span id="cVideos" class="mono">0</span>
+      </div>
+      <div class="row"><span class="muted">articles</span><span id="cArticles" class="mono">0</span></div>
+      <div class="row"><span class="muted">drm</span><span id="cDrm" class="mono">0</span></div>
+    </div>
+
+    <div class="card">
+      <div class="k">Output</div>
+      <div id="outPath" class="mono" style="word-break:break-all">D:\Courses</div>
+      <button style="margin-top:8px;width:100%" onclick="openPicker()">Choose folder</button>
+    </div>
+  </aside>
+
+  <main>
+    <div class="toolbar">
+      <input id="courseUrl" class="grow" type="text" placeholder="https://www.udemy.com/course/… or course id">
+      <button class="primary" onclick="loadCourse()">Load course</button>
+    </div>
+
+    <div class="listbar">
+      <button class="ghost" onclick="selectAll(true)">Select all</button>
+      <button class="ghost" onclick="selectAll(false)">Clear</button>
+      <input id="search" class="grow" type="text" placeholder="filter…" oninput="applyFilter()" style="max-width:280px">
+      <span id="selection" class="count">0 selected</span>
+      <button class="primary" id="dlBtn" onclick="download()" disabled>Download</button>
+    </div>
+
+    <div class="tablewrap">
+      <table>
+        <thead><tr>
+          <th style="width:36px"></th><th style="width:70px">#</th>
+          <th>Title</th><th style="width:70px">Type</th><th style="width:70px">Status</th>
+        </tr></thead>
+        <tbody id="rows"><tr><td colspan="5" class="empty">Load a course to begin</td></tr></tbody>
+      </table>
+    </div>
+
+    <footer>
+      <div class="row" style="margin-bottom:6px">
+        <span id="progressLabel" class="muted">idle</span>
+        <span id="progressCount" class="mono muted">0 / 0</span>
+      </div>
+      <div class="bar"><div id="progressBar"></div></div>
+      <pre class="logs" id="logs"></pre>
+    </footer>
+  </main>
+</div>
+
+<div class="overlay" id="picker">
+  <div class="modal">
+    <header>
+      <button class="ghost" onclick="browse(pickerParent)">↑ Up</button>
+      <input id="pickerPath" class="grow mono" type="text" onkeydown="if(event.key==='Enter')browse(this.value)">
+    </header>
+    <div class="dirs" id="pickerList"></div>
+    <footer>
+      <button class="ghost" onclick="closePicker()">Cancel</button>
+      <button class="primary" onclick="useFolder()">Use this folder</button>
+    </footer>
+  </div>
+</div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+let rows = [], rowsById = new Map(), selected = new Set(), loadedCourse = null;
+let pickerCwd = "", pickerParent = "";
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  });
+  return res.json();
+}
+
+function pill(state) {
+  const cls = {RUNNING: "p-run", STOPPED: "p-stop", UNKNOWN: "p-unk", IDLE: "p-idle"}[state] || "p-idle";
+  return `<span class="pill ${cls}">${state || "IDLE"}</span>`;
+}
+
+function renderState(s) {
+  $("#user").textContent = s.session.user || "not loaded";
+  $("#sessPill").className = "pill " + (s.session.ok ? "p-run" : "p-stop");
+  $("#sessPill").textContent = s.session.ok ? "OK" : "OFF";
+  $("#base").textContent = s.session.base || "-";
+  if (document.activeElement !== $("#cookiePath")) $("#cookiePath").value = s.session.cookies || "";
+  $("#outPath").textContent = s.output;
+  if (s.course) { loadedCourse = s.course; $("#courseName").textContent = s.course.title; }
+
+  const order = ["api", "cdm", "ffmpeg", "mp4decrypt", "output"];
+  $("#checks").innerHTML = order.map((k) => {
+    const c = s.checks[k] || {state: "UNKNOWN", detail: ""};
+    return `<div class="row"><span class="mono">${k}</span>${pill(c.state)}</div>
+            <div class="mono muted" style="margin:-2px 0 6px;word-break:break-all">${c.detail || ""}</div>`;
+  }).join("");
+
+  const p = s.progress;
+  $("#progressBar").style.width = p.total ? (100 * p.done / p.total) + "%" : "0%";
+  $("#progressCount").textContent = `${p.done} / ${p.total}`;
+  $("#progressLabel").textContent = p.running ? (p.current || "working…") : (p.total ? "finished" : "idle");
+  $("#dlBtn").disabled = p.running || selected.size === 0;
+  const logs = $("#logs");
+  if (logs.dataset.last !== s.logs.join("\n")) {
+    logs.textContent = s.logs.join("\n");
+    logs.dataset.last = s.logs.join("\n");
+    logs.scrollTop = logs.scrollHeight;
+  }
+}
+
+function badge(r) {
+  if (r.kind === "article") return `<span class="badge b-page">PAGE</span>`;
+  return r.drm ? `<span class="badge b-drm">DRM</span>` : `<span class="badge b-plain">PLAIN</span>`;
+}
+
+function statusCell(r) {
+  if (r.status === "ok") return `<span class="s-ok">ok</span>`;
+  if (r.status === "fail") return `<span class="s-fail">fail</span>`;
+  if (r.status) return `<span class="s-work">…</span>`;
+  return `<span class="muted">—</span>`;
+}
+
+function renderRows() {
+  const body = $("#rows");
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="5" class="empty">${loadedCourse ? "no items" : "Load a course to begin"}</td></tr>`;
+    return;
+  }
+  body.innerHTML = rows.map((r, i) => `
+    <tr data-i="${i}" data-title="${r.title.toLowerCase()}">
+      <td><input type="checkbox" ${selected.has(r.id) ? "checked" : ""} onchange="toggle('${r.id}', this.checked)"></td>
+      <td class="mono muted">${r.label}</td>
+      <td class="t" title="${r.title.replace(/"/g, "&quot;")}">${r.title}</td>
+      <td>${badge(r)}</td>
+      <td class="st">${statusCell(r)}</td>
+    </tr>`).join("");
+  $("#cVideos").textContent = rows.filter((r) => r.kind === "video").length;
+  $("#cArticles").textContent = rows.filter((r) => r.kind === "article").length;
+  $("#cDrm").textContent = rows.filter((r) => r.drm).length;
+  $("#selection").textContent = `${selected.size} selected`;
+}
+
+function updateStatuses() {
+  for (const r of rows) {
+    const tr = document.querySelector(`tr[data-i="${rows.indexOf(r)}"]`);
+    if (!tr) continue;
+    tr.querySelector("td.st").innerHTML = statusCell(r);
+    tr.querySelector("input[type=checkbox]").checked = selected.has(r.id);
+  }
+}
+
+function toggle(id, on) {
+  on ? selected.add(id) : selected.delete(id);
+  $("#selection").textContent = `${selected.size} selected`;
+  $("#dlBtn").disabled = selected.size === 0;
+}
+
+function selectAll(on) {
+  selected.clear();
+  if (on) rows.forEach((r) => selected.add(r.id));
+  renderRows();
+}
+
+function applyFilter() {
+  const q = $("#search").value.toLowerCase();
+  document.querySelectorAll("#rows tr").forEach((tr) => {
+    const title = tr.dataset.title || "";
+    tr.style.display = !q || title.includes(q) ? "" : "none";
+  });
+}
+
+async function loadCourse() {
+  const url = $("#courseUrl").value.trim();
+  if (!url) return;
+  $("#progressLabel").textContent = "loading curriculum…";
+  const res = await api("/api/course", {url});
+  if (!res.ok) { $("#progressLabel").textContent = res.error; return; }
+  selected.clear();
+  await loadRows();
+  renderRows();
+}
+
+async function loadRows() {
+  const res = await api("/api/rows");
+  rows = res.rows || [];
+  rowsById = new Map(rows.map((r) => [r.id, r]));
+  applyFilter();
+}
+
+async function download() {
+  if (!selected.size) return;
+  const res = await api("/api/download", {ids: [...selected]});
+  if (!res.ok) $("#progressLabel").textContent = res.error;
+}
+
+async function setSession() {
+  const path = $("#cookiePath").value.trim();
+  if (!path) return;
+  const res = await api("/api/session", {path});
+  $("#progressLabel").textContent = res.ok ? `session ok: ${res.user}` : res.error;
+}
+
+async function openPicker() {
+  $("#picker").classList.add("on");
+  await browse($("#outPath").textContent);
+}
+
+function closePicker() { $("#picker").classList.remove("on"); }
+
+async function browse(path) {
+  const res = await api("/api/browse?path=" + encodeURIComponent(path));
+  pickerCwd = res.cwd; pickerParent = res.parent || res.cwd;
+  $("#pickerPath").value = res.cwd;
+  $("#pickerList").innerHTML = res.dirs.map((d) => {
+    const name = d.name === ".." ? ".." : d.name;
+    return `<div class="dir" onclick="browse('${d.path.replace(/\\/g, "\\\\")}')">
+              <span>${d.name === ".." ? "⬆" : "📁"}</span><span class="mono">${name}</span></div>`;
+  }).join("");
+}
+
+async function useFolder() {
+  const res = await api("/api/output", {path: pickerCwd});
+  if (res.ok) { $("#outPath").textContent = res.output; closePicker(); }
+}
+
+async function refreshLoop() {
+  try {
+    const s = await api("/api/state");
+    renderState(s);
+    if (rows.length) { await loadRows(); updateStatuses(); }
+  } catch (e) {}
+  setTimeout(refreshLoop, 1500);
+}
+
+loadRows().then(() => { if (rows.length) renderRows(); });
+refreshLoop();
+</script>
+</body>
+</html>

@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Local web app for the Udemy downloader.
+
+    .\\.venv\\Scripts\\python.exe tools\\app.py
+    open http://127.0.0.1:8765
+
+Serves the UI from app_ui.html and exposes a small JSON API. Binds loopback only;
+mutating endpoints require application/json, which blocks cross-origin form posts.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import threading
+import time
+import traceback
+import webbrowser
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlparse
+
+HERE = Path(__file__).resolve().parent
+import sys
+
+sys.path.insert(0, str(HERE))
+
+import udemy_cli as cli  # noqa: E402
+import widevine_helper as wh  # noqa: E402
+
+CONF = Path.home() / ".udemy-cli" / "app.json"
+PORT = int(os.environ.get("UDEMY_APP_PORT", "8765"))
+LOCK = threading.RLock()
+
+
+def find_mp4decrypt() -> str | None:
+    for p in (Path(r"D:\tools\bento4\mp4decrypt.exe"), HERE / "mp4decrypt.exe"):
+        if p.is_file():
+            return str(p)
+    found = shutil.which("mp4decrypt")
+    if found:
+        return found
+    hits = sorted(Path(os.environ.get("TEMP", ".")).glob("bento4/**/bin/mp4decrypt.exe"))
+    return str(hits[0]) if hits else None
+
+
+class App:
+    def __init__(self) -> None:
+        conf = {}
+        try:
+            conf = json.loads(CONF.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        self.cookies = Path(conf.get("cookies") or Path.home() / ".udemy-cli" / "cookies.json")
+        self.base = conf.get("base") or "https://www.udemy.com"
+        self.output = Path(conf.get("output") or r"D:\Courses")
+        self.cdm = Path(conf.get("cdm") or HERE.parent / "device.wvd")
+        self.mp4decrypt = find_mp4decrypt()
+        self.ck = ""
+        self.user = ""
+        self.course: dict | None = None
+        self.rows: list[dict] = []
+        self.by_id: dict[str, dict] = {}
+        self.logs: deque[str] = deque(maxlen=80)
+        self.checks: dict[str, dict] = {}
+        self.progress = {"running": False, "done": 0, "total": 0, "failed": 0, "current": ""}
+        self.worker: threading.Thread | None = None
+        self.last_check = 0.0
+        cli.log = self.log
+        wh.log = self.log
+
+    # ---------------------------------------------------------------- helpers
+    def log(self, *parts: object) -> None:
+        text = " ".join(str(p) for p in parts).replace("\n", " ")
+        with LOCK:
+            self.logs.append(time.strftime("%H:%M:%S ") + text[:240])
+
+    def save(self) -> None:
+        CONF.parent.mkdir(parents=True, exist_ok=True)
+        CONF.write_text(json.dumps({
+            "cookies": str(self.cookies), "base": self.base,
+            "output": str(self.output), "cdm": str(self.cdm),
+        }, indent=2), encoding="utf-8")
+
+    def detect_base(self) -> str:
+        hosts = set()
+        try:
+            for c in json.loads(self.cookies.read_text(encoding="utf-8")):
+                domain = (c.get("domain") or "").lstrip(".")
+                if c.get("name") == "access_token" and domain.endswith("udemy.com"):
+                    hosts.add(domain)
+        except Exception:
+            pass
+        for host in hosts:
+            if host not in ("www.udemy.com", "udemy.com"):
+                return f"https://{host}"
+        return "https://www.udemy.com"
+
+    def use_session(self, path: str) -> dict:
+        target = Path(path).expanduser()
+        if not target.is_file():
+            return {"ok": False, "error": f"file not found: {target}"}
+        self.cookies = target
+        self.base = self.detect_base()
+        cli.ORIGIN, cli.API = self.base, self.base + "/api-2.0"
+        try:
+            self.ck = cli.load_cookies(str(self.cookies))
+            me = cli.api_get("/users/me/?fields[user]=display_name", self.ck)
+            self.user = me.get("display_name") or "?"
+            self.save()
+            self.log(f"session ok: {self.user} @ {self.base}")
+            self.check_health(force=True)
+            return {"ok": True, "user": self.user, "base": self.base}
+        except Exception as exc:
+            self.ck, self.user = "", ""
+            self.log(f"session failed: {exc}")
+            return {"ok": False, "error": str(exc)}
+
+    def check_health(self, force: bool = False) -> None:
+        if not force and time.time() - self.last_check < 20:
+            return
+        checks: dict[str, dict] = {}
+        if self.ck:
+            started = time.time()
+            try:
+                cli.api_get("/users/me/?fields[user]=display_name", self.ck)
+                checks["api"] = {"state": "RUNNING",
+                                 "detail": f"HTTP 200 · {int((time.time() - started) * 1000)} ms"}
+            except Exception as exc:
+                checks["api"] = {"state": "STOPPED", "detail": str(exc)[:80]}
+        else:
+            checks["api"] = {"state": "STOPPED", "detail": "no session"}
+        if self.cdm.is_file():
+            try:
+                from pywidevine.device import Device
+
+                dev = Device.load(str(self.cdm))
+                checks["cdm"] = {"state": "RUNNING",
+                                 "detail": f"{dev.type.name} · SL{dev.security_level} · {dev.system_id}"}
+            except Exception as exc:
+                checks["cdm"] = {"state": "STOPPED", "detail": f"unreadable: {exc}"[:80]}
+        else:
+            checks["cdm"] = {"state": "STOPPED", "detail": f"missing: {self.cdm}"}
+        exe = shutil.which("ffmpeg")
+        if exe:
+            try:
+                line = __import__("subprocess").run([exe, "-version"], capture_output=True,
+                                                    text=True, timeout=8).stdout.splitlines()[0]
+                checks["ffmpeg"] = {"state": "RUNNING", "detail": line.split("version ")[1].split()[0]}
+            except Exception:
+                checks["ffmpeg"] = {"state": "UNKNOWN", "detail": "version unreadable"}
+        else:
+            checks["ffmpeg"] = {"state": "STOPPED", "detail": "not in PATH"}
+        checks["mp4decrypt"] = ({"state": "RUNNING", "detail": Path(self.mp4decrypt).name}
+                                if self.mp4decrypt else
+                                {"state": "STOPPED", "detail": "not found — audio decrypt fails"})
+        if self.output.exists():
+            free = shutil.disk_usage(self.output).free / 2**30
+            checks["output"] = {"state": "RUNNING", "detail": f"{free:.0f} GB free"}
+        else:
+            checks["output"] = {"state": "STOPPED", "detail": "missing — created on download"}
+        self.checks = checks
+        self.last_check = time.time()
+
+    # ---------------------------------------------------------------- course
+    def load_course(self, text: str) -> dict:
+        if not self.ck:
+            return {"ok": False, "error": "import cookies first"}
+        try:
+            slug = cli.lecture_url_from_arg(text)
+            course = cli.api_get(f"/courses/{slug}/?fields[course]=id,title,url", self.ck)
+            cid = str(course.get("id"))
+            items = cli.fetch_curriculum(cid, self.ck)
+            rows: list[dict] = []
+            sections: dict[str, int] = {}
+            for job in cli.plan(items):
+                kind = (job.get("asset_type") or "").lower()
+                if kind not in ("video", "article"):
+                    continue
+                asset = job["raw"].get("asset") or {}
+                if job["section"] not in sections:
+                    sections[job["section"]] = len(sections) + 1
+                rows.append({
+                    "id": str(job["id"]), "section": job["section"],
+                    "label": f'{sections[job["section"]]:02d}.{job["index"]:02d}',
+                    "title": job["title"], "kind": kind,
+                    "drm": bool(asset.get("course_is_drmed")), "status": "",
+                })
+            with LOCK:
+                self.course = {"id": cid, "title": course.get("title") or cid}
+                self.rows = rows
+                self.by_id = {r["id"]: r for r in rows}
+                self.progress = {"running": False, "done": 0, "total": 0, "failed": 0, "current": ""}
+            drm = sum(1 for r in rows if r["drm"])
+            self.log(f"loaded {len(rows)} items ({drm} DRM)")
+            return {"ok": True, "count": len(rows), "drm": drm}
+        except Exception as exc:
+            self.log(f"course failed: {exc}")
+            return {"ok": False, "error": str(exc)}
+
+    # -------------------------------------------------------------- download
+    def start_download(self, ids: list[str]) -> dict:
+        if self.worker and self.worker.is_alive():
+            return {"ok": False, "error": "download already running"}
+        picked = [self.by_id[i] for i in ids if i in self.by_id]
+        if not picked:
+            return {"ok": False, "error": "nothing selected"}
+        self.worker = threading.Thread(target=self._run, args=(picked,), daemon=True)
+        self.worker.start()
+        return {"ok": True, "count": len(picked)}
+
+    def _run(self, picked: list[dict]) -> None:
+        target = self.output / cli.safe_name(self.course["title"], 70)
+        args = SimpleNamespace(cdm=self.cdm, keys=[], mp4decrypt=self.mp4decrypt,
+                               ffmpeg="ffmpeg", keep=False)
+        with LOCK:
+            self.progress = {"running": True, "done": 0, "total": len(picked),
+                             "failed": 0, "current": ""}
+        for index, row in enumerate(picked, start=1):
+            with LOCK:
+                self.progress.update(current=row["title"], done=index - 1)
+                row["status"] = "…"
+            job = {"id": row["id"], "title": row["title"], "section": row["section"],
+                   "index": int(row["label"].split(".")[-1]), "course_id": self.course["id"],
+                   "asset_type": "Video" if row["kind"] == "video" else "Article",
+                   "raw": {"id": row["id"]}}
+            try:
+                result = cli.download_lecture(job, self.ck, target, 8, True)
+                if result.get("status") == "drm":
+                    wh.process_job(Path(result["path"]), args)
+                ok = result.get("status") in ("drm", "done", "exists", "ok", "page")
+                with LOCK:
+                    row["status"] = "ok" if ok else "fail"
+                    if not ok:
+                        self.progress["failed"] += 1
+                        self.log(f"{row['title']}: {result.get('detail') or result.get('status')}")
+            except Exception as exc:
+                with LOCK:
+                    row["status"] = "fail"
+                    self.progress["failed"] += 1
+                self.log(f"{row['title']}: {exc}")
+        with LOCK:
+            self.progress.update(running=False, done=len(picked), current="")
+        self.log(f"batch finished: {len(picked) - self.progress['failed']}/{len(picked)} ok → {target}")
+
+    # ------------------------------------------------------------------ views
+    def state(self) -> dict:
+        with LOCK:
+            return {
+                "session": {"ok": bool(self.user), "user": self.user, "base": self.base,
+                            "cookies": str(self.cookies)},
+                "checks": self.checks,
+                "course": self.course,
+                "output": str(self.output),
+                "cdm": str(self.cdm),
+                "mp4decrypt": self.mp4decrypt or "",
+                "progress": dict(self.progress),
+                "logs": list(self.logs)[-12:],
+            }
+
+    def rows_payload(self) -> dict:
+        with LOCK:
+            rows = [dict(r) for r in self.rows]
+        return {"rows": rows,
+                "counts": {"videos": sum(1 for r in rows if r["kind"] == "video"),
+                           "articles": sum(1 for r in rows if r["kind"] == "article"),
+                           "drm": sum(1 for r in rows if r["drm"])}}
+
+    def browse(self, path: str) -> dict:
+        cwd = Path(path).expanduser()
+        if not cwd.is_dir():
+            cwd = cwd.parent if cwd.parent.is_dir() else Path.home()
+        dirs = []
+        if cwd.parent != cwd:
+            dirs.append({"name": "..", "path": str(cwd.parent)})
+        else:
+            for letter in "CDEFGH":
+                drive = Path(f"{letter}:\\")
+                if drive.exists():
+                    dirs.append({"name": str(drive), "path": str(drive)})
+        try:
+            for child in sorted(cwd.iterdir(), key=lambda p: p.name.lower()):
+                if child.is_dir() and not child.name.startswith("."):
+                    dirs.append({"name": child.name, "path": str(child)})
+        except OSError:
+            pass
+        return {"cwd": str(cwd), "parent": str(cwd.parent) if cwd.parent != cwd else "",
+                "dirs": dirs}
+
+
+APP = App()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "udemy-app/1"
+
+    def log_message(self, *args) -> None:  # silence per-request noise
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code: int = 200) -> None:
+        self._send(code, json.dumps(obj).encode(), "application/json; charset=utf-8")
+
+    def _host_ok(self) -> bool:
+        host = (self.headers.get("Host") or "").split(":")[0]
+        return host in ("127.0.0.1", "localhost", "::1")
+
+    def do_GET(self) -> None:
+        if not self._host_ok():
+            self._json({"error": "forbidden"}, 403)
+            return
+        url = urlparse(self.path)
+        if url.path in ("/", "/index.html"):
+            self._send(200, (HERE / "app_ui.html").read_bytes(), "text/html; charset=utf-8")
+            return
+        if url.path == "/api/state":
+            APP.check_health()
+            self._json(APP.state())
+            return
+        if url.path == "/api/rows":
+            self._json(APP.rows_payload())
+            return
+        if url.path == "/api/browse":
+            path = parse_qs(url.query).get("path", [""])[0]
+            self._json(APP.browse(path or str(APP.output)))
+            return
+        self._json({"error": "not found"}, 404)
+
+    def do_POST(self) -> None:
+        if not self._host_ok():
+            self._json({"error": "forbidden"}, 403)
+            return
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            self._json({"error": "json required"}, 415)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            data = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            self._json({"error": "bad json"}, 400)
+            return
+        path = urlparse(self.path).path
+        try:
+            if path == "/api/session":
+                self._json(APP.use_session(data.get("path", "")))
+            elif path == "/api/course":
+                self._json(APP.load_course(data.get("url", "")))
+            elif path == "/api/output":
+                target = Path(data.get("path", "")).expanduser()
+                target.mkdir(parents=True, exist_ok=True)
+                APP.output = target
+                APP.save()
+                APP.check_health(force=True)
+                self._json({"ok": True, "output": str(target)})
+            elif path == "/api/download":
+                self._json(APP.start_download([str(i) for i in data.get("ids", [])]))
+            elif path == "/api/refresh":
+                APP.check_health(force=True)
+                self._json({"ok": True})
+            else:
+                self._json({"error": "not found"}, 404)
+        except Exception as exc:
+            traceback.print_exc()
+            self._json({"error": str(exc)}, 500)
+
+
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def main() -> int:
+    server = Server(("127.0.0.1", PORT), Handler)
+    APP.check_health(force=True)
+    if APP.cookies.is_file():
+        APP.use_session(str(APP.cookies))
+    url = f"http://127.0.0.1:{PORT}"
+    print(f"udemy app: {url}")
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -177,10 +177,19 @@ session.
 
 ### What this means
 
-Everything except the CDM exists: KID, PSSH, license URL, request shape. The missing piece
-is still the device private key (`device.wvd`). Two workable routes remain — a `.wvd` from an
-unlocked L3 device, or handing PSSH + license URL to a third-party CDM service. The second
-route exposes a live session token, so prefer the first.
+Everything except the CDM existed here: KID, PSSH, license URL, request shape. **The CDM
+half is now closed** — an Android 11 L3 `.wvd` was obtained, and this endpoint answered
+`HTTP 200` with a signed challenge and returned the content key
+`3a23734f-2e7a-47e6-98fe-456d49c87d81`. The captured `cbcs` segments decrypted and muxed to
+a clean 1280x720 H.264 file. See `HANDOFF.md` → "L3 CDM" for the pool and the setup.
+
+Two practical notes from the successful run:
+
+- The tenant origin matters. A Udemy Business account lives on `https://<tenant>.udemy.com`;
+  its API, license endpoint and `Origin`/`Referer` headers must use that host, not
+  `www.udemy.com`. `tools/udemy_license.py --base` and `tools/udemy_cli.py --base` handle it.
+- `media_license_token` is a ~5-minute JWT pinning `user_agent`. Every job must be
+  regenerated from a fresh session.
 
 ### Tools added for this
 

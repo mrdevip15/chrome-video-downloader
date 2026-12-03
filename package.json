@@ -1,0 +1,9 @@
+{
+  "name": "udemy-downloader",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Root shortcut: npm start launches the Electron app in ./electron",
+  "scripts": {
+    "start": "npm --prefix electron start"
+  }
+}

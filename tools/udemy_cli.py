@@ -33,12 +33,14 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-API = "https://www.udemy.com/api-2.0"
+ORIGIN = "https://www.udemy.com"
+API = f"{ORIGIN}/api-2.0"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 CONF_DIR = Path.home() / ".udemy-cli"
@@ -99,22 +101,30 @@ def save_cookies(browser: str | None, path: str | None) -> int:
     return 0
 
 
-def load_cookies() -> str:
-    if not CONF_FILE.exists():
+def load_cookies(path: str | None = None) -> str:
+    src = Path(path) if path else CONF_FILE
+    if not src.exists():
         die(f"no saved session. run: python {sys.argv[0]} login --browser edge")
-    cookies = json.loads(CONF_FILE.read_text(encoding="utf-8"))
+    cookies = json.loads(src.read_text(encoding="utf-8"))
     return "; ".join(f'{c["name"]}={c["value"]}' for c in cookies if "udemy.com" in c.get("domain", ""))
 
 
 # ---------------------------------------------------------------------- http
 
-def api_get(path: str, ck: str, referer: str = "https://www.udemy.com/") -> dict:
+def api_get(path: str, ck: str, referer: str | None = None, retries: int = 4) -> dict:
     req = urllib.request.Request(f"{API}{path}", headers={
         "Cookie": ck, "User-Agent": UA, "Accept": "application/json",
-        "Referer": referer, "X-Requested-With": "XMLHttpRequest",
+        "Referer": referer or f"{ORIGIN}/", "X-Requested-With": "XMLHttpRequest",
     })
-    with urllib.request.urlopen(req, timeout=45) as r:
-        return json.loads(r.read().decode("utf-8"))
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=45) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            # 403/429/5xx from the curriculum endpoints are rate limiting, not auth.
+            if exc.code not in (403, 429, 500, 502, 503, 504) or attempt >= retries:
+                raise
+            time.sleep(2 ** attempt)
 
 
 def lecture_url_from_arg(arg: str) -> str:
@@ -130,16 +140,17 @@ def lecture_url_from_arg(arg: str) -> str:
 
 def fetch_curriculum(course_id: str, ck: str) -> list[dict]:
     items: list[dict] = []
-    url = f"/courses/{course_id}/cached-subscriber-curriculum-items/"
     q = urllib.parse.urlencode(CURRICULUM_FIELDS)
-    referer = f"https://www.udemy.com/course/{course_id}/"
+    referer = f"{ORIGIN}/course/{course_id}/"
+    # Udemy Business tenants do not serve the cached- variant; the plain endpoint works everywhere.
+    url = f"/courses/{course_id}/subscriber-curriculum-items/"
     while url:
         body = api_get(f"{url}?{q}" if "?" not in url else url, ck, referer)
         results = body.get("results") or []
         items.extend(results)
         url = body.get("next")
         if url:
-            url = url.replace("https://www.udemy.com/api-2.0", "")
+            url = url.replace(f"{ORIGIN}/api-2.0", "")
         if not results:
             break
     return items
@@ -165,12 +176,14 @@ def plan(items: list[dict]) -> list[dict]:
     out = []
     for section in sections:
         for index, lecture in enumerate(section["lectures"], start=1):
+            asset = lecture.get("asset") or {}
             out.append({
                 "section": section["title"],
                 "index": index,
                 "id": lecture.get("id"),
                 "title": safe_name(lecture.get("title")),
-                "asset_type": lecture.get("asset_type"),
+                # asset_type lives on the nested asset, not on the lecture item.
+                "asset_type": lecture.get("asset_type") or asset.get("asset_type"),
                 "raw": lecture,
             })
     return out
@@ -205,7 +218,7 @@ def fetch_playlist(url: str, work_dir: Path, ck: str, workers: int) -> Path:
     playlist that points at local files (key included) — it then only does decryption
     and muxing, which it is good at.
     """
-    headers = {"Cookie": ck, "User-Agent": UA, "Referer": "https://www.udemy.com/"}
+    headers = {"Cookie": ck, "User-Agent": UA, "Referer": f"{ORIGIN}/"}
 
     def get_text(target: str) -> str:
         req = urllib.request.Request(target, headers=headers)
@@ -284,6 +297,116 @@ def fetch_playlist(url: str, work_dir: Path, ck: str, workers: int) -> Path:
 
 # ------------------------------------------------------------------- workers
 
+def drm_tracks(src: str, stem: str, folder: Path, ck: str, workers: int) -> list[Path]:
+    """Save the still-encrypted fMP4 fragments (video + optional audio) for offline decryption.
+
+    The segments keep their CENC/cbcs boxes; only widevine_helper.py can turn them into
+    playable files. Concatenating init + segments gives Bento4/ffmpeg one input per track.
+    """
+    headers = {"Cookie": ck, "User-Agent": UA, "Referer": f"{ORIGIN}/"}
+
+    def get_text(target: str, limit: int = 400_000) -> str:
+        req = urllib.request.Request(target, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.read(limit).decode("utf-8", "replace")
+
+    def grab_all(urls: list[str]) -> bytes:
+        def one(u: str) -> bytes:
+            req = urllib.request.Request(u, headers=headers)
+            with urllib.request.urlopen(req, timeout=180) as r:
+                return r.read()
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            return b"".join(pool.map(one, urls))
+
+    master = get_text(src)
+    audio = re.search(r'#EXT-X-MEDIA:TYPE=AUDIO[^\n]*URI="([^"]+)"', master)
+    plans = [
+        ("", urllib.parse.urljoin(src, pick_variant(master)), ".enc.mp4"),
+        (".audio", urllib.parse.urljoin(src, audio.group(1)) if audio else None, ".enc.m4a"),
+    ]
+
+    out: list[Path] = []
+    for suffix, pl_url, ext in plans:
+        if not pl_url:
+            continue
+        text = get_text(pl_url)
+        urls: list[str] = []
+        m = re.search(r'#EXT-X-MAP:URI="([^"]+)"', text)
+        if m:
+            urls.append(urllib.parse.urljoin(pl_url, m.group(1)))
+        urls += [urllib.parse.urljoin(pl_url, ln.strip()) for ln in text.splitlines()
+                 if ln.strip() and not ln.startswith("#")]
+        dest = folder / f"{stem}{suffix}{ext}"
+        dest.write_bytes(grab_all(urls))
+        out.append(dest)
+    return out
+
+
+SUB_LANGS: set[str] = {"en"}
+
+
+def caption_lang(cap: dict) -> str:
+    m = re.search(r"/([a-z]{2})_[A-Z]{2}/", cap.get("url") or "")
+    if m:
+        return m.group(1)
+    return "und"
+
+
+def save_extras(asset: dict, folder: Path, stem: str, ck: str, langs: set[str] | None = None) -> list[str]:
+    """Save subtitles and supplementary material next to the media file."""
+    langs = SUB_LANGS if langs is None else langs
+    saved: list[str] = []
+    seen: set[str] = set()
+    for cap in asset.get("captions") or []:
+        lang, url = caption_lang(cap), cap.get("url")
+        if (langs and lang not in langs) or not url or lang in seen:
+            continue
+        try:
+            req = urllib.request.Request(url, headers={"Cookie": ck, "User-Agent": UA,
+                                                       "Referer": f"{ORIGIN}/"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                (folder / f"{stem}.{lang}.vtt").write_bytes(r.read())
+            seen.add(lang)
+            saved.append(f"{stem}.{lang}.vtt")
+        except Exception:
+            pass
+
+    if (asset.get("asset_type") or "").lower() != "video" and asset.get("body"):
+        page = folder / f"{stem}.html"
+        title = safe_name(asset.get("title") or stem)
+        page.write_text(
+            f"<!doctype html>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n"
+            f"<article>\n{asset['body']}\n</article>\n", encoding="utf-8")
+        saved.append(page.name)
+
+    aid = asset.get("id")
+    for path in (f"/assets/{aid}/attachments/?page_size=100",
+                 f"/assets/{aid}/attachments/"):
+        try:
+            body = api_get(path, ck)
+        except Exception:
+            continue
+        items = body.get("results") or []
+        if not items:
+            continue
+        files_dir = folder / f"{stem}.files"
+        for item in items:
+            url = item.get("url")
+            if not url:
+                continue
+            name = safe_name(item.get("file_name") or item.get("title") or "attachment", 120)
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    files_dir.mkdir(parents=True, exist_ok=True)
+                    (files_dir / name).write_bytes(r.read())
+                saved.append(f"{stem}.files/{name}")
+            except Exception:
+                pass
+        break
+    return saved
+
+
 def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
                      keep_captions: bool) -> dict:
     lecture = job["raw"]
@@ -296,23 +419,35 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
         return {"id": job["id"], "title": stem, "status": "exists"}
 
     asset = lecture.get("asset") or {}
-    if not asset and job.get("id"):
+    # Curriculum responses carry a *cached* asset: the media_license_token is often hours old
+    # (only ~5 minutes of life) and captions/body are missing entirely. Always re-resolve.
+    if job.get("id"):
         try:
             detail = api_get(
                 f'/users/me/subscribed-courses/{job["course_id"]}/lectures/{job["id"]}/'
-                f'?fields[lecture]=id,title,asset&fields[asset]=asset_type,media_sources,'
-                f'media_license_token,course_is_drmed', ck)
-            asset = detail.get("asset") or {}
+                f'?fields[lecture]=id,title,asset&fields[asset]=asset_type,body,description,'
+                f'captions,attachments,media_sources,media_license_token,course_is_drmed', ck)
+            asset = detail.get("asset") or asset
         except Exception as exc:
-            return {"id": job["id"], "title": stem, "status": "error", "detail": str(exc)}
+            if not asset:
+                return {"id": job["id"], "title": stem, "status": "error", "detail": str(exc)}
+
+    if (asset.get("asset_type") or "").lower() != "video":
+        if not asset:
+            return {"id": job["id"], "title": stem, "status": "no-source"}
+        saved = save_extras(asset, folder, stem, ck) if keep_captions else []
+        return {"id": job["id"], "title": stem, "status": "page" if saved else "no-source",
+                "files": saved}
 
     if asset.get("course_is_drmed"):
-        from udemy_license import build_license_url, pssh_from_manifest  # same tools dir
+        import udemy_license as ul  # same tools dir
+        ul.set_base(ORIGIN)         # tenant-aware license URL
+        build_license_url, pssh_from_manifest = ul.build_license_url, ul.pssh_from_manifest
         kid = pssh = None
         src = best_hls(asset.get("media_sources") or [])
         if src:
             try:
-                headers = {"Cookie": ck, "User-Agent": UA, "Referer": "https://www.udemy.com/"}
+                headers = {"Cookie": ck, "User-Agent": UA, "Referer": f"{ORIGIN}/"}
                 with urllib.request.urlopen(urllib.request.Request(src, headers=headers), timeout=60) as r:
                     master = r.read(200_000).decode("utf-8", "replace")
                 variants = [ln.strip() for ln in master.splitlines() if ln.strip() and not ln.startswith("#")]
@@ -323,6 +458,13 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
             except Exception:
                 pass
 
+        if not src:
+            return {"id": job["id"], "title": stem, "status": "no-source"}
+        try:
+            files = drm_tracks(src, stem, folder, ck, seg_workers)
+        except Exception as exc:
+            return {"id": job["id"], "title": stem, "status": "failed", "detail": f"segments: {exc}"}
+
         token = asset.get("media_license_token")
         job_path = folder / f"{stem}.widevine.json"
         job_path.write_text(json.dumps({
@@ -330,16 +472,21 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
             "encryption": "widevine",
             "course_id": job["course_id"],
             "lecture_id": job["id"],
+            "output": f"{stem}.mp4",
+            "files": [p.name for p in files],
             "kids": [kid] if kid else [],
             "pssh": [{"b64": pssh}] if pssh else [],
             "license": {
                 "url": build_license_url(token) if token else None,
                 "method": "POST",
-                "headers": {"Origin": "https://www.udemy.com", "Referer": "https://www.udemy.com/",
+                "headers": {"Origin": ORIGIN, "Referer": f"{ORIGIN}/",
                             "User-Agent": UA, "Content-Type": "application/octet-stream"},
             },
         }, indent=2), encoding="utf-8")
-        return {"id": job["id"], "title": stem, "status": "drm", "path": str(job_path)}
+        saved = save_extras(asset, folder, stem, ck) if keep_captions else []
+        return {"id": job["id"], "title": stem, "status": "drm",
+                "path": str(job_path), "bytes": sum(p.stat().st_size for p in files),
+                "files": saved}
 
     src = best_hls(asset.get("media_sources") or [])
     if not src:
@@ -369,21 +516,10 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
     tmp.replace(target)
     shutil.rmtree(segments, ignore_errors=True)
 
-    if keep_captions:
-        for cap in asset.get("captions") or []:
-            lang = cap.get("language") or "en"
-            url = cap.get("url")
-            if not url:
-                continue
-            try:
-                req = urllib.request.Request(url, headers={"Cookie": ck, "User-Agent": UA})
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    (folder / f"{stem}.{lang}.vtt").write_bytes(r.read())
-            except Exception:
-                pass
+    saved = save_extras(asset, folder, stem, ck) if keep_captions else []
 
     return {"id": job["id"], "title": stem, "status": "ok",
-            "size": target.stat().st_size, "path": str(target)}
+            "size": target.stat().st_size, "path": str(target), "files": saved}
 
 
 def die(message: str) -> int:
@@ -410,15 +546,29 @@ def main() -> int:
                        help="concurrent fragment downloads per lecture (default 8)")
         p.add_argument("--include-non-video", action="store_true",
                        help="also walk articles/quizzes (they have no media and are skipped by default)")
+        p.add_argument("--base", default=None,
+                       help="portal origin, e.g. https://cobaudemy.udemy.com for a Udemy Business tenant")
+        p.add_argument("--cookies", default=None,
+                       help="cookie-export JSON to use instead of the saved ~/.udemy-cli/cookies.json")
         if name == "download":
             p.add_argument("--no-captions", action="store_true", help="skip subtitle files")
+            p.add_argument("--subs", default="en",
+                           help="caption languages to save, comma separated (default: en; 'all' for every track)")
 
     args = ap.parse_args()
 
     if args.cmd == "login":
         return save_cookies(args.browser, args.cookies)
 
-    ck = load_cookies()
+    global ORIGIN, API, SUB_LANGS
+    if getattr(args, "base", None):
+        ORIGIN = args.base.rstrip("/")
+        API = f"{ORIGIN}/api-2.0"
+    if getattr(args, "subs", None):
+        SUB_LANGS = set() if args.subs.strip().lower() == "all" else {
+            s.strip() for s in args.subs.split(",") if s.strip()}
+
+    ck = load_cookies(getattr(args, "cookies", None))
     slug = lecture_url_from_arg(args.course)
     try:
         course = api_get(f"/courses/{slug}/?fields[course]=id,title,url", ck)

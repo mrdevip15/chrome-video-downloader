@@ -88,6 +88,58 @@ headers), derives the content keys, decrypts with `mp4decrypt` (Bento4) or
 `*.keys.json`, and `--keys KID:KEY` skips licensing entirely if you already have
 the keys. `--watch` keeps the helper polling the folder for new jobs.
 
+### Electron app
+
+```powershell
+cd electron
+npm install
+npm start
+```
+
+`main.js` starts the Python backend automatically (picks a free loopback port), waits
+for `/api/state`, then loads the UI in a native window. It reuses an already-running
+backend if one answers on port 8765, and kills the child it spawned on exit.
+
+### Web app
+
+```powershell
+.\.venv\Scripts\python.exe tools\app.py
+```
+
+Opens `http://127.0.0.1:8765` in the browser. Left panel shows live service health
+(session, API, CDM, ffmpeg, mp4decrypt, output folder); the table lists every lecture
+with a `DRM` / `PAGE` badge; folder picker is a real directory browser. Downloads run
+one lecture at a time and decrypt immediately, because the license token lives ~5 minutes.
+The server binds loopback only and rejects non-JSON mutations.
+
+### TUI controller
+
+Two panes: commands on the left, live service health on the right (session, Udemy API,
+CDM, ffmpeg, mp4decrypt, course, output folder, queue). A stopped component is visible
+before a download fails on it. DRM lectures are flagged `DRM` and decrypted on the spot —
+the license token lives ~5 minutes, so download and decrypt stay together.
+
+```powershell
+.\.venv\Scripts\python.exe tools\tui.py --cookies C:\path\cookies.json --out D:\Courses
+```
+
+Menu: Session → Course → Output folder (interactive directory picker) → Lectures
+(space to select, `a`/`n`, `d` to download). `r` re-checks every service. The tenant
+origin is auto-detected from the cookie domains; settings persist in `~/.udemy-cli/tui.json`.
+
+### Extras: subtitles, article pages, attachments
+
+Per lecture, next to the media file:
+
+| Output | Source |
+|---|---|
+| `<stem>.<lang>.vtt` | `asset.captions`; default `en`, `--subs en,id` or `--subs all` |
+| `<stem>.html` | Article lectures (`asset.body`) |
+| `<stem>.files/…` | `asset.attachments`, when the lecture has any |
+
+Udemy serves WebVTT, not SRT; the `.vtt` is saved as-is. Articles appear as `PAGE` in the
+TUI list and are downloadable like videos.
+
 For a lecture whose player never exposes a manifest URL via the API, open the
 lecture in the page, let it play for a couple of seconds so the hooks capture the
 license request, then download it from the **Live Sniffer** tab — the sniffer sees

@@ -27,9 +27,17 @@ import sys
 import urllib.parse
 import urllib.request
 
-API = "https://www.udemy.com/api-2.0"
+ORIGIN = "https://www.udemy.com"
+API = f"{ORIGIN}/api-2.0"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def set_base(origin: str) -> None:
+    """Point the module at a Udemy Business tenant (https://<tenant>.udemy.com)."""
+    global ORIGIN, API
+    ORIGIN = origin.rstrip("/")
+    API = f"{ORIGIN}/api-2.0"
 
 
 def load_cookies(path: str | None, browser: str | None) -> list[dict]:
@@ -84,7 +92,7 @@ def fetch_text(url: str, ck: str, referer: str, limit: int = 200_000) -> str:
 
 def resolve_course(slug_or_id: str, ck: str) -> dict:
     q = urllib.parse.urlencode({"fields[course]": "id,title,url"})
-    return fetch_json(f"{API}/courses/{slug_or_id}/?{q}", ck, "https://www.udemy.com/")
+    return fetch_json(f"{API}/courses/{slug_or_id}/?{q}", ck, f"{ORIGIN}/")
 
 
 def lecture_asset(course_id: str, lecture_id: str, ck: str, referer: str) -> dict:
@@ -138,13 +146,18 @@ def build_license_url(token: str) -> str:
 
 
 def main() -> int:
+    global ORIGIN, API
     ap = argparse.ArgumentParser()
     ap.add_argument("course", help="course slug or numeric id")
     ap.add_argument("lecture", help="lecture id")
     ap.add_argument("--cookies", help="cookie-export JSON array")
     ap.add_argument("--browser", help="read cookies from this browser instead (chrome, edge, firefox)")
     ap.add_argument("--out", help="write the widevine job here")
+    ap.add_argument("--base", default=ORIGIN,
+                    help="portal origin, e.g. https://cobaudemy.udemy.com for a Udemy Business tenant")
     args = ap.parse_args()
+
+    set_base(args.base)
 
     cookies = load_cookies(args.cookies, args.browser)
     ck = cookie_header(cookies)
@@ -152,7 +165,7 @@ def main() -> int:
     course = resolve_course(args.course, ck)
     cid = str(course.get("id"))
     slug = (course.get("url") or "").rstrip("/").split("/")[-1]
-    referer = f"https://www.udemy.com/course/{slug}/learn/lecture/{args.lecture}"
+    referer = f"{ORIGIN}/course/{slug}/learn/lecture/{args.lecture}"
 
     lec = lecture_asset(cid, args.lecture, ck, referer)
     asset = lec.get("asset") or {}
@@ -170,8 +183,8 @@ def main() -> int:
     variants = [ln for ln in master.splitlines() if ln and not ln.startswith("#")]
     kid = pssh = None
     if variants:
-        base_dir = hls["src"].rsplit("/", 1)[0] + "/"
-        media = fetch_text(base_dir + variants[0], ck, referer, limit=6000)
+        # Variant lines may be absolute URLs; urljoin handles both forms.
+        media = fetch_text(urllib.parse.urljoin(hls["src"], variants[0]), ck, referer, limit=6000)
         kid, pssh = pssh_from_manifest(media)
 
     token = asset.get("media_license_token")
@@ -192,7 +205,7 @@ def main() -> int:
             "url": lic_url,
             "method": "POST",
             "headers": {
-                "Origin": "https://www.udemy.com",
+                "Origin": ORIGIN,
                 "Referer": referer,
                 "User-Agent": UA,
                 "Content-Type": "application/octet-stream",

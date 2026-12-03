@@ -1,0 +1,13 @@
+{
+  "name": "udemy-downloader-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Electron shell that boots the local Python backend and renders the downloader UI",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^33.2.0"
+  }
+}
