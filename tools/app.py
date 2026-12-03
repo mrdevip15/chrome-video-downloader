@@ -115,8 +115,11 @@ class App:
             return {"ok": True, "user": self.user, "base": self.base}
         except Exception as exc:
             self.ck, self.user = "", ""
-            self.log(f"session failed: {exc}")
-            return {"ok": False, "error": str(exc)}
+            msg = str(exc)
+            if "403" in msg or "401" in msg:
+                msg += " — cookies expired or exported without the HttpOnly access_token; re-export from a logged-in browser"
+            self.log(f"session failed: {msg}")
+            return {"ok": False, "error": msg}
 
     def check_health(self, force: bool = False) -> None:
         if not force and time.time() - self.last_check < 20:
