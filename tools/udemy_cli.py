@@ -353,7 +353,8 @@ def caption_lang(cap: dict) -> str:
     return "und"
 
 
-def save_extras(asset: dict, folder: Path, stem: str, ck: str, langs: set[str] | None = None) -> list[str]:
+def save_extras(asset: dict, folder: Path, stem: str, ck: str, langs: set[str] | None = None,
+                lecture: dict | None = None, course_id: str | None = None) -> list[str]:
     """Save subtitles and supplementary material next to the media file."""
     langs = SUB_LANGS if langs is None else langs
     saved: list[str] = []
@@ -392,31 +393,44 @@ def save_extras(asset: dict, folder: Path, stem: str, ck: str, langs: set[str] |
             f"<article>\n{asset['body']}\n</article>\n", encoding="utf-8")
         saved.append(page.name)
 
-    aid = asset.get("id")
-    for path in (f"/assets/{aid}/attachments/?page_size=100",
-                 f"/assets/{aid}/attachments/"):
+    # Supplementary resources (the "Resources" dropdown in the Udemy UI).
+    resources = (lecture or {}).get("supplementary_assets") or []
+    for sup in resources:
+        aid = sup.get("id")
+        if not aid or not course_id:
+            continue
+        lid = (lecture or {}).get("id")
+        q = "fields[asset]=download_urls,external_url,filename,title,asset_type"
         try:
-            body = api_get(path, ck)
+            detail = api_get(
+                f"/users/me/subscribed-courses/{course_id}/lectures/{lid}/"
+                f"supplementary-assets/{aid}/?{q}", ck)
         except Exception:
             continue
-        items = body.get("results") or []
-        if not items:
-            continue
+        res = detail.get("asset") or detail
         files_dir = folder / f"{stem}.files"
-        for item in items:
-            url = item.get("url")
-            if not url:
-                continue
-            name = safe_name(item.get("file_name") or item.get("title") or "attachment", 120)
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": UA})
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    files_dir.mkdir(parents=True, exist_ok=True)
-                    (files_dir / name).write_bytes(r.read())
-                saved.append(f"{stem}.files/{name}")
-            except Exception:
-                pass
-        break
+        got = False
+        for entries in (res.get("download_urls") or {}).values():
+            for entry in entries or []:
+                url = entry.get("file") or entry.get("url")
+                if not url:
+                    continue
+                name = safe_name(res.get("filename") or res.get("title") or "attachment", 120)
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": UA})
+                    with urllib.request.urlopen(req, timeout=180) as r:
+                        files_dir.mkdir(parents=True, exist_ok=True)
+                        (files_dir / name).write_bytes(r.read())
+                    saved.append(f"{stem}.files/{name}")
+                    got = True
+                except Exception:
+                    pass
+        external = res.get("external_url")
+        if external and not got:
+            files_dir.mkdir(parents=True, exist_ok=True)
+            name = safe_name(res.get("title") or "link", 100) + ".url"
+            (files_dir / name).write_text(f"[InternetShortcut]\nURL={external}\n", encoding="utf-8")
+            saved.append(f"{stem}.files/{name}")
     return saved
 
 
@@ -434,21 +448,27 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
     asset = lecture.get("asset") or {}
     # Curriculum responses carry a *cached* asset: the media_license_token is often hours old
     # (only ~5 minutes of life) and captions/body are missing entirely. Always re-resolve.
+    detail = None
     if job.get("id"):
         try:
             detail = api_get(
                 f'/users/me/subscribed-courses/{job["course_id"]}/lectures/{job["id"]}/'
-                f'?fields[lecture]=id,title,asset&fields[asset]=asset_type,body,description,'
-                f'captions,attachments,media_sources,media_license_token,course_is_drmed', ck)
+                f'?fields[lecture]=id,title,asset,supplementary_assets&'
+                f'fields[asset]=asset_type,body,description,'
+                f'captions,media_sources,media_license_token,course_is_drmed', ck)
             asset = detail.get("asset") or asset
         except Exception as exc:
             if not asset:
                 return {"id": job["id"], "title": stem, "status": "error", "detail": str(exc)}
+    extras = dict(lecture)
+    if detail:
+        extras.update(detail)
 
     if (asset.get("asset_type") or "").lower() != "video":
         if not asset:
             return {"id": job["id"], "title": stem, "status": "no-source"}
-        saved = save_extras(asset, folder, stem, ck) if keep_captions else []
+        saved = save_extras(asset, folder, stem, ck, lecture=extras,
+                            course_id=job["course_id"]) if keep_captions else []
         return {"id": job["id"], "title": stem, "status": "page" if saved else "no-source",
                 "files": saved}
 
@@ -496,7 +516,8 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
                             "User-Agent": UA, "Content-Type": "application/octet-stream"},
             },
         }, indent=2), encoding="utf-8")
-        saved = save_extras(asset, folder, stem, ck) if keep_captions else []
+        saved = save_extras(asset, folder, stem, ck, lecture=extras,
+                            course_id=job["course_id"]) if keep_captions else []
         return {"id": job["id"], "title": stem, "status": "drm",
                 "path": str(job_path), "bytes": sum(p.stat().st_size for p in files),
                 "files": saved}
@@ -529,7 +550,8 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
     tmp.replace(target)
     shutil.rmtree(segments, ignore_errors=True)
 
-    saved = save_extras(asset, folder, stem, ck) if keep_captions else []
+    saved = save_extras(asset, folder, stem, ck, lecture=extras,
+                        course_id=job["course_id"]) if keep_captions else []
 
     return {"id": job["id"], "title": stem, "status": "ok",
             "size": target.stat().st_size, "path": str(target), "files": saved}

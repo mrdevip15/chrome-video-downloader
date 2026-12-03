@@ -135,7 +135,7 @@ Per lecture, next to the media file:
 |---|---|
 | `<stem>.<lang>.vtt` | `asset.captions`; default `en`, `--subs en,id` or `--subs all` |
 | `<stem>.html` | Article lectures (`asset.body`) |
-| `<stem>.files/…` | `asset.attachments`, when the lecture has any |
+| `<stem>.files/…` | `supplementary_assets` (the **Resources** dropdown): real files via `download_urls`, external links as `.url` |
 
 Udemy serves WebVTT, not SRT; the `.vtt` is saved as-is. Articles appear as `PAGE` in the
 TUI list and are downloadable like videos.
