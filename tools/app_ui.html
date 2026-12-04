@@ -171,8 +171,8 @@
       <label class="muted"><input type="checkbox" id="fSrt" checked> srt</label>
       <label class="muted"><input type="checkbox" id="fRes" checked> resources</label>
       <label class="muted"><input type="checkbox" id="fPages" checked> pages</label>
-      <label class="muted"><input type="checkbox" id="fOnlyHave"> only with selected</label>
       <input id="search" class="grow" type="text" placeholder="filter…" oninput="applyFilter()" style="max-width:220px">
+      <span id="visibleCount" class="count"></span>
       <span id="selection" class="count">0 selected</span>
       <button class="primary" id="dlBtn" onclick="download()" disabled>Download</button>
     </div>
@@ -370,6 +370,7 @@ function renderRows() {
   $("#cArticles").textContent = rows.filter((r) => r.kind === "article").length;
   $("#cDrm").textContent = rows.filter((r) => r.drm).length;
   $("#selection").textContent = `${selected.size} selected`;
+  applyFilter();
 }
 
 function updateStatuses() {
@@ -415,17 +416,30 @@ function pickCourse(id) {
   loadCourse();
 }
 
+function rowMatchesKinds(r) {
+  const kinds = includeKinds();
+  if (!kinds.length) return false;
+  const files = r.files || {};
+  return kinds.some((k) => {
+    if (k === "video") return r.kind === "video";
+    if (k === "pages") return r.kind === "article";
+    if (k === "resources") return (r.resources || []).length > 0 || (files.resources || []).length > 0;
+    if (k === "srt") return (files.srt || []).length > 0 || r.kind === "video";
+    return false;
+  });
+}
+
 function applyFilter() {
   const q = $("#search").value.toLowerCase();
-  const onlyHave = $("#fOnlyHave").checked;
-  const kinds = includeKinds();
+  let visible = 0;
   document.querySelectorAll("#rows tr").forEach((tr) => {
     if (!tr.dataset.i) return;
     const r = rows[+tr.dataset.i];
-    const match = !q || (tr.dataset.title || "").includes(q);
-    const has = !onlyHave || kinds.some((k) => (r.files && (r.files[k] || []).length));
-    tr.style.display = match && has ? "" : "none";
+    const match = (!q || (tr.dataset.title || "").includes(q)) && rowMatchesKinds(r);
+    tr.style.display = match ? "" : "none";
+    if (match) visible++;
   });
+  $("#visibleCount").textContent = `${visible} / ${rows.length} shown`;
 }
 
 async function loadCourse() {
@@ -560,11 +574,8 @@ function renderFiles(files) {
 
 async function loadFiles() {
   const q = $("#fileSearch").value.trim();
-  let ext = fileExt;
-  if ($("#fOnlyHave").checked) {
-    const kinds = includeKinds();
-    ext = kinds.map((k) => EXT_FOR_KIND[k]).join(",");
-  }
+  const kinds = includeKinds();
+  const ext = kinds.length ? kinds.map((k) => EXT_FOR_KIND[k]).join(",") : "";
   const res = await api(`/api/files?ext=${encodeURIComponent(ext)}&q=${encodeURIComponent(q)}`);
   renderFiles(res.files || []);
 }
@@ -584,11 +595,18 @@ async function refreshLoop() {
   setTimeout(refreshLoop, 1500);
 }
 
-["fVideo", "fSrt", "fRes", "fPages", "fOnlyHave"].forEach((id) => {
+["fVideo", "fSrt", "fRes", "fPages"].forEach((id) => {
   $("#" + id).addEventListener("change", () => { renderRows(); applyFilter(); });
 });
 setView("lectures");
-if (new URLSearchParams(location.search).get("view") === "files") setTimeout(() => setView("files"), 50);
+const params0 = new URLSearchParams(location.search);
+if (params0.get("only")) {
+  const only = new Set(params0.get("only").split(","));
+  for (const [id, k] of [["fVideo", "video"], ["fSrt", "srt"],
+                         ["fRes", "resources"], ["fPages", "pages"]]) $("#" + id).checked = only.has(k);
+  syncExtFromInclude();
+}
+if (params0.get("view") === "files") setTimeout(() => setView("files"), 50);
 loadRows().then(() => {
   if (rows.length) { renderRows(); applyFilter(); }
   const resId = new URLSearchParams(location.search).get("res");
