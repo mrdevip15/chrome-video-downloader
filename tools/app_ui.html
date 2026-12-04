@@ -135,7 +135,12 @@
     <div class="listbar">
       <button class="ghost" onclick="selectAll(true)">Select all</button>
       <button class="ghost" onclick="selectAll(false)">Clear</button>
-      <input id="search" class="grow" type="text" placeholder="filter…" oninput="applyFilter()" style="max-width:280px">
+      <span class="muted">Include:</span>
+      <label class="muted"><input type="checkbox" id="fVideo" checked> video</label>
+      <label class="muted"><input type="checkbox" id="fSrt" checked> srt</label>
+      <label class="muted"><input type="checkbox" id="fRes" checked> resources</label>
+      <label class="muted"><input type="checkbox" id="fPages" checked> pages</label>
+      <input id="search" class="grow" type="text" placeholder="filter…" oninput="applyFilter()" style="max-width:240px">
       <span id="selection" class="count">0 selected</span>
       <button class="primary" id="dlBtn" onclick="download()" disabled>Download</button>
     </div>
@@ -327,7 +332,13 @@ async function loadRows() {
 
 async function download() {
   if (!selected.size) return;
-  const res = await api("/api/download", {ids: [...selected]});
+  const options = {
+    video: $("#fVideo").checked,
+    captions: $("#fSrt").checked,
+    resources: $("#fRes").checked,
+    articles: $("#fPages").checked,
+  };
+  const res = await api("/api/download", {ids: [...selected], options});
   if (!res.ok) $("#progressLabel").textContent = res.error;
 }
 

@@ -354,12 +354,13 @@ def caption_lang(cap: dict) -> str:
 
 
 def save_extras(asset: dict, folder: Path, stem: str, ck: str, langs: set[str] | None = None,
-                lecture: dict | None = None, course_id: str | None = None) -> list[str]:
+                lecture: dict | None = None, course_id: str | None = None,
+                captions: bool = True, resources: bool = True, pages: bool = True) -> list[str]:
     """Save subtitles and supplementary material next to the media file."""
     langs = SUB_LANGS if langs is None else langs
     saved: list[str] = []
     seen: set[str] = set()
-    for cap in asset.get("captions") or []:
+    for cap in ((asset.get("captions") or []) if captions else []):
         lang, url = caption_lang(cap), cap.get("url")
         if (langs and lang not in langs) or not url or lang in seen:
             continue
@@ -385,7 +386,7 @@ def save_extras(asset: dict, folder: Path, stem: str, ck: str, langs: set[str] |
         except Exception:
             pass
 
-    if (asset.get("asset_type") or "").lower() != "video" and asset.get("body"):
+    if pages and (asset.get("asset_type") or "").lower() != "video" and asset.get("body"):
         page = folder / f"{stem}.html"
         title = safe_name(asset.get("title") or stem)
         page.write_text(
@@ -394,7 +395,7 @@ def save_extras(asset: dict, folder: Path, stem: str, ck: str, langs: set[str] |
         saved.append(page.name)
 
     # Supplementary resources (the "Resources" dropdown in the Udemy UI).
-    resources = (lecture or {}).get("supplementary_assets") or []
+    resources = ((lecture or {}).get("supplementary_assets") or []) if resources else []
     for sup in resources:
         aid = sup.get("id")
         if not aid or not course_id:
@@ -435,7 +436,14 @@ def save_extras(asset: dict, folder: Path, stem: str, ck: str, langs: set[str] |
 
 
 def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
-                     keep_captions: bool) -> dict:
+                     keep_captions: bool, opts: dict | None = None) -> dict:
+    opts = opts or {}
+    want_video = opts.get("video", True)
+    want_captions = keep_captions and opts.get("captions", True)
+    want_resources = opts.get("resources", True)
+    want_pages = opts.get("articles", True)
+    extra_opts = {"captions": want_captions, "resources": want_resources, "pages": want_pages}
+
     lecture = job["raw"]
     folder = out_dir / job["section"]
     folder.mkdir(parents=True, exist_ok=True)
@@ -464,11 +472,21 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
     if detail:
         extras.update(detail)
 
-    if (asset.get("asset_type") or "").lower() != "video":
+    kind = (asset.get("asset_type") or "").lower()
+    if kind != "video" and not want_pages:
+        return {"id": job["id"], "title": stem, "status": "skipped"}
+
+    if kind == "video" and not want_video:
+        saved = save_extras(asset, folder, stem, ck, lecture=extras,
+                            course_id=job["course_id"], **extra_opts)
+        return {"id": job["id"], "title": stem,
+                "status": "extras" if saved else "skipped", "files": saved}
+
+    if kind != "video":
         if not asset:
             return {"id": job["id"], "title": stem, "status": "no-source"}
         saved = save_extras(asset, folder, stem, ck, lecture=extras,
-                            course_id=job["course_id"]) if keep_captions else []
+                            course_id=job["course_id"], **extra_opts)
         return {"id": job["id"], "title": stem, "status": "page" if saved else "no-source",
                 "files": saved}
 
@@ -517,7 +535,7 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
             },
         }, indent=2), encoding="utf-8")
         saved = save_extras(asset, folder, stem, ck, lecture=extras,
-                            course_id=job["course_id"]) if keep_captions else []
+                            course_id=job["course_id"], **extra_opts)
         return {"id": job["id"], "title": stem, "status": "drm",
                 "path": str(job_path), "bytes": sum(p.stat().st_size for p in files),
                 "files": saved}
@@ -551,7 +569,7 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
     shutil.rmtree(segments, ignore_errors=True)
 
     saved = save_extras(asset, folder, stem, ck, lecture=extras,
-                        course_id=job["course_id"]) if keep_captions else []
+                        course_id=job["course_id"], **extra_opts)
 
     return {"id": job["id"], "title": stem, "status": "ok",
             "size": target.stat().st_size, "path": str(target), "files": saved}

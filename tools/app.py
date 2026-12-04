@@ -225,17 +225,17 @@ class App:
             return {"ok": False, "error": str(exc)}
 
     # -------------------------------------------------------------- download
-    def start_download(self, ids: list[str]) -> dict:
+    def start_download(self, ids: list[str], options: dict | None = None) -> dict:
         if self.worker and self.worker.is_alive():
             return {"ok": False, "error": "download already running"}
         picked = [self.by_id[i] for i in ids if i in self.by_id]
         if not picked:
             return {"ok": False, "error": "nothing selected"}
-        self.worker = threading.Thread(target=self._run, args=(picked,), daemon=True)
+        self.worker = threading.Thread(target=self._run, args=(picked, options or {}), daemon=True)
         self.worker.start()
         return {"ok": True, "count": len(picked)}
 
-    def _run(self, picked: list[dict]) -> None:
+    def _run(self, picked: list[dict], opts: dict) -> None:
         target = self.output / cli.safe_name(self.course["title"], 70)
         args = SimpleNamespace(cdm=self.cdm, keys=[], mp4decrypt=self.mp4decrypt,
                                ffmpeg="ffmpeg", keep=False)
@@ -251,10 +251,11 @@ class App:
                    "asset_type": "Video" if row["kind"] == "video" else "Article",
                    "raw": {"id": row["id"]}}
             try:
-                result = cli.download_lecture(job, self.ck, target, 8, True)
+                result = cli.download_lecture(job, self.ck, target, 8, True, opts)
                 if result.get("status") == "drm":
                     wh.process_job(Path(result["path"]), args)
-                ok = result.get("status") in ("drm", "done", "exists", "ok", "page")
+                ok = result.get("status") in ("drm", "done", "exists", "ok",
+                                              "page", "extras", "skipped")
                 with LOCK:
                     row["status"] = "ok" if ok else "fail"
                     if not ok:
@@ -389,7 +390,8 @@ class Handler(BaseHTTPRequestHandler):
                 APP.check_health(force=True)
                 self._json({"ok": True, "output": str(target)})
             elif path == "/api/download":
-                self._json(APP.start_download([str(i) for i in data.get("ids", [])]))
+                ids = [str(i) for i in data.get("ids", [])]
+                self._json(APP.start_download(ids, data.get("options") or {}))
             elif path == "/api/refresh":
                 APP.check_health(force=True)
                 self._json({"ok": True})
