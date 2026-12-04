@@ -61,6 +61,7 @@ summary { cursor: pointer; }
 .settings { display: grid; gap: 8px; padding: 16px 0; border-top: 1px solid var(--line); }
 .settings button { justify-self: start; }
 .settings select { width: 100%; }
+.settings .parallel-select { width: auto; }
 #outPath { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .pill, .badge { font-size: .78rem; font-weight: 650; padding: 2px 6px; border-radius: 4px; white-space: nowrap; background: var(--raised); color: var(--muted); }
 .p-run, .s-ok { color: var(--accent); }
@@ -104,6 +105,13 @@ tbody tr:focus-within, tbody tr:hover { background: var(--side); }
 .chip { background: transparent; }
 .chip.on { color: var(--accent); border-color: var(--accent); }
 .activity { flex: none; padding: 13px 15px; background: var(--side); border-radius: 10px; border: 1px solid var(--line); }
+.activity-header { align-items: start; flex-wrap: wrap; gap: 8px 14px; }
+.queue-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.queue-count { margin-top: 7px; font-variant-numeric: tabular-nums; }
+.active-downloads { list-style: none; padding: 0; margin: 7px 0 0; max-height: 82px; overflow: auto; }
+.active-downloads li { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; border-top: 1px solid var(--line); padding: 3px 0; }
+.active-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.active-phase { flex: none; }
 .stall-notice { margin-top: 9px; color: var(--warning); font-size: .86rem; }
 .activity progress { width: 100%; height: 7px; margin: 12px 0 6px; accent-color: var(--accent); }
 .activity details { color: var(--muted); }

@@ -8,7 +8,7 @@ const serviceLabels = {api: "Course API", cdm: "Media device", ffmpeg: "FFmpeg",
 const params = new URLSearchParams(location.search);
 let rows = [], selected = new Set(), currentCourse = null, coursesLoadedFor = "";
 let pickerParent = "", pickerCwd = "", view = "lectures", fileExt = "";
-let running = false, busy = false, fileRequest = 0, rowRequest = 0, fileSearchTimer;
+let running = false, busy = false, queue = {}, activeSnapshot = "", fileRequest = 0, rowRequest = 0, fileSearchTimer;
 let rowNodes = new Map();
 const resolvedResources = new Map();
 let lastChecks = "", lastRows = "", sessionUser = "", queueMessage = false;
@@ -67,12 +67,20 @@ function allKinds() {
 }
 
 function refreshButtons() {
-  const locked = busy || running;
+  const locked = busy || queue.locked;
   $("#dlBtn").disabled = locked || !selected.size || !allKinds().length;
   $("#resumeBtn").disabled = locked || !rows.length || !allKinds().length || $("#fForce").checked;
-  for (const id of ["loadCourseBtn", "sessionBtn", "pickerBtn", "myCourses", "courseUrl"]) {
+  for (const id of ["loadCourseBtn", "pickerBtn", "myCourses", "courseUrl"]) {
     $("#" + id).disabled = locked;
   }
+  $("#sessionBtn").disabled = busy || Boolean(queue.running);
+  $("#queueActions").hidden = !(queue.locked || queue.failed);
+  $("#pauseQueue").hidden = !queue.locked || queue.paused || queue.waiting_session || queue.stopping;
+  $("#resumeQueue").hidden = !queue.paused || queue.stopping;
+  $("#resumeQueue").disabled = busy || Boolean(queue.active?.length) || queue.waiting_session;
+  $("#stopQueue").hidden = !queue.locked || queue.stopping;
+  $("#retryQueue").hidden = queue.locked || !queue.failed;
+  for (const id of ["pauseQueue", "stopQueue", "retryQueue"]) $("#" + id).disabled = busy;
   $("#selection").textContent = `${selected.size} selected`;
 }
 
@@ -102,24 +110,79 @@ function renderState(state) {
   const p = state.progress;
   if (running && !p.running && queueMessage) message("");
   running = p.running;
-  const attempt = p.max_attempts > 1 && p.attempt > 1 ? ` · attempt ${p.attempt}/${p.max_attempts}` : "";
-  const status = p.stalled ? "Download stalled" : p.phase || "Preparing";
-  const label = p.running
-    ? [status, p.current].filter(Boolean).join(" · ") + attempt
-    : p.total ? (p.failed ? `Finished with ${p.failed} failed` : "Batch complete") : "Ready";
+  queue = p;
+  renderQueue(p);
+  const logText = state.logs.join("\n");
+  if ($("#logs").textContent !== logText) $("#logs").textContent = logText;
+  refreshButtons();
+}
+
+function renderQueue(p) {
+  const active = p.active || [];
+  let label = "Ready";
+  if (p.stopping) label = "Stopping queue…";
+  else if (p.waiting_session) label = "Waiting for the original Udemy session";
+  else if (p.paused) label = active.length ? "Pausing active downloads…" : "Queue paused";
+  else if (p.running) label = p.stalled ? "Download stalled" : "Downloading";
+  else if (p.total) label = p.cancelled ? "Queue stopped" : p.failed ? "Queue finished with errors" : "Queue complete";
+
   const progressLabel = $("#progressLabel");
   if (progressLabel.textContent !== label) progressLabel.textContent = label;
-  progressLabel.classList.toggle("s-warning", p.stalled || Boolean(p.failed));
+  progressLabel.classList.toggle("s-warning", Boolean(p.stalled || p.failed));
+  const counts = [
+    `${p.complete || 0} downloaded`,
+    `${p.failed || 0} failed`,
+    `${active.length} active`,
+    `${p.queued || 0} queued`,
+  ];
+  if (p.skipped) counts.push(`${p.skipped} skipped`);
+  if (p.cancelled) counts.push(`${p.cancelled} stopped`);
+  $("#progressCount").textContent = p.total ? counts.join(" · ") : "";
+  $("#progressBar").max = p.total || 1;
+  $("#progressBar").value = p.done || 0;
+  $("#progressBar").title = `${p.done || 0} of ${p.total || 0} items processed`;
   const notice = $("#stallNotice");
   const stallText = p.last_stall ? [p.last_stall.message, p.last_stall.title].filter(Boolean).join(" · ") : "";
   if (notice.textContent !== stallText) notice.textContent = stallText;
   notice.hidden = !stallText;
-  $("#progressCount").textContent = p.total ? `${p.done} / ${p.total}` : "";
-  $("#progressBar").max = p.total || 1;
-  $("#progressBar").value = p.done;
-  const logText = state.logs.join("\n");
-  if ($("#logs").textContent !== logText) $("#logs").textContent = logText;
+
+  const list = $("#activeDownloads");
+  list.hidden = !active.length;
+  const signature = JSON.stringify(active);
+  if (signature === activeSnapshot) return;
+  activeSnapshot = signature;
+  list.replaceChildren(...active.map((item) => {
+    const row = element("li");
+    const title = element("span", item.title, "active-title");
+    title.title = item.title;
+    const phase = item.stalled ? "Stalled" : item.phase;
+    const attempt = item.attempt > 1 ? ` · attempt ${item.attempt}` : "";
+    row.append(title, element("span", phase + attempt, item.stalled ? "meta active-phase s-warning" : "meta active-phase"));
+    return row;
+  }));
+}
+
+function downloadSettings() {
+  return {
+    parallel: Number($("#parallelDownloads").value),
+    auto_retry: $("#autoRetry").checked,
+    auto_resume: $("#autoResume").checked,
+  };
+}
+
+async function queueAction(command) {
+  if (busy) return;
+  busy = true;
   refreshButtons();
+  try {
+    const result = await api("/api/queue", {action: command});
+    if (!result.ok) throw new Error(result.error);
+    message("");
+    renderState(await api("/api/state"));
+  } finally {
+    busy = false;
+    refreshButtons();
+  }
 }
 
 function emptyRow(text, cols) {
@@ -131,10 +194,14 @@ function emptyRow(text, cols) {
 }
 
 function renderRowDetails(row, refs) {
-  const statuses = {ok: ["Complete", "s-ok"], fail: ["Failed", "s-fail"], working: ["Working", ""]};
+  const statuses = {
+    ok: ["Downloaded", "s-ok"], fail: ["Failed", "s-fail"], working: ["Active", ""],
+    queued: [queue.paused ? "Paused" : "Queued", ""], skipped: ["Skipped", ""], cancelled: ["Stopped", ""],
+  };
   const [status, css] = statuses[row.status] || ["Ready", ""];
   refs.status.textContent = status;
   refs.status.className = `meta ${css}`;
+  refs.status.title = row.error || "";
   const summaries = [];
   const allNames = [];
   for (const kind of allKinds()) {
@@ -249,7 +316,7 @@ async function loadRows(force = false) {
   const request = ++rowRequest;
   const result = await api("/api/rows");
   if (request !== rowRequest) return;
-  const snapshot = JSON.stringify(result.rows || []);
+  const snapshot = JSON.stringify([result.rows || [], Boolean(queue.paused)]);
   if (!force && snapshot === lastRows) return;
   lastRows = snapshot;
   rows = result.rows || [];
@@ -290,13 +357,13 @@ async function loadMyCourses() {
 }
 
 async function startDownload(resume) {
-  if (busy || running) return;
+  if (busy || queue.locked) return;
   busy = true;
   refreshButtons();
   const options = {
     video: $("#fVideo").checked, captions: $("#fSrt").checked,
     resources: $("#fRes").checked, articles: $("#fPages").checked,
-    auto_retry: $("#autoRetry").checked, force: $("#fForce").checked, resume,
+    ...downloadSettings(), force: $("#fForce").checked, resume,
   };
   try {
     const result = await api("/api/download", {ids: [...selected], options});
@@ -304,9 +371,9 @@ async function startDownload(resume) {
       message(result.error, !resume || !result.error.startsWith("No missing"));
       return;
     }
-    running = true;
     message(`${result.count} lecture${result.count === 1 ? "" : "s"} queued.`);
     queueMessage = true;
+    renderState(await api("/api/state"));
   } finally {
     busy = false;
     refreshButtons();
@@ -459,9 +526,26 @@ if (params.has("only")) {
 }
 if (params.get("view") === "files") setView("files");
 $("#autoRetry").checked = localStorage.getItem("course-auto-retry") !== "off";
-$("#autoRetry").addEventListener("change", () => {
-  localStorage.setItem("course-auto-retry", $("#autoRetry").checked ? "on" : "off");
-});
+$("#autoResume").checked = localStorage.getItem("course-auto-resume") !== "off";
+$("#parallelDownloads").value = localStorage.getItem("course-parallel") || "3";
+if (!$("#parallelDownloads").value) $("#parallelDownloads").value = "3";
+for (const selector of ["#autoRetry", "#autoResume", "#parallelDownloads"]) {
+  $(selector).addEventListener("change", () => action(async () => {
+    const options = downloadSettings();
+    localStorage.setItem("course-auto-retry", options.auto_retry ? "on" : "off");
+    localStorage.setItem("course-auto-resume", options.auto_resume ? "on" : "off");
+    localStorage.setItem("course-parallel", String(options.parallel));
+    if (queue.total) {
+      const result = await api("/api/queue", {action: "settings", options});
+      if (!result.ok) throw new Error(result.error);
+    }
+  }));
+}
+for (const [selector, command] of Object.entries({
+  "#pauseQueue": "pause", "#resumeQueue": "resume", "#retryQueue": "retry", "#stopQueue": "stop",
+})) {
+  $(selector).addEventListener("click", () => action(() => queueAction(command)));
+}
 action(async () => {
   await loadRows();
   const resourceRow = rowNodes.get(params.get("res"));

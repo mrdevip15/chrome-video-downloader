@@ -9,8 +9,10 @@ mutating endpoints require application/json, which blocks cross-origin form post
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -19,6 +21,8 @@ from uuid import uuid4
 import traceback
 import webbrowser
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,13 +36,17 @@ sys.path.insert(0, str(HERE))
 import udemy_cli as cli  # noqa: E402
 import widevine_helper as wh  # noqa: E402
 
+BACKEND_IN_USE = 73
 CONF = Path.home() / ".udemy-cli" / "app.json"
-PROGRESS = Path.home() / ".udemy-cli" / "progress.json"
+QUEUE_FILE = Path.home() / ".udemy-cli" / "desktop-queue.json"
 DEFAULT_OUTPUT = Path(r"D:\Courses")
 PORT = int(os.environ.get("UDEMY_APP_PORT", "8765"))
 LOCK = threading.RLock()
 STALL_SECONDS = 30
 MAX_RETRIES = 2
+DEFAULT_PARALLEL = 3
+MAX_PARALLEL = 6
+QUEUE_FINISHED = {"ok", "fail", "skipped", "cancelled"}
 ARTIFACT_OPTIONS = {"video": "video", "srt": "captions", "resources": "resources", "pages": "articles"}
 
 FILE_KINDS = {
@@ -48,6 +56,12 @@ FILE_KINDS = {
     ".html": "page", ".url": "page",
 }
 SKIP_SUFFIXES = {".json", ".part", ".tmp"}
+
+
+def safe_log_text(value: object) -> str:
+    text = str(value)
+    text = re.sub(r"(?i)((?:--key|-decryption_key|-cenc_decryption_key)\s+)\S+", r"\1[redacted]", text)
+    return re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[redacted]", text)
 
 
 def find_mp4decrypt() -> str | None:
@@ -62,7 +76,7 @@ def find_mp4decrypt() -> str | None:
 
 
 class App:
-    def __init__(self) -> None:
+    def __init__(self, queue_file: Path | None = None) -> None:
         conf = {}
         try:
             conf = json.loads(CONF.read_text(encoding="utf-8"))
@@ -75,30 +89,33 @@ class App:
         self.mp4decrypt = find_mp4decrypt()
         self.ck = ""
         self.user = ""
+        self.user_id = ""
         self.course: dict | None = None
         self.rows: list[dict] = []
         self.by_id: dict[str, dict] = {}
         self.logs: deque[str] = deque(maxlen=80)
         self.checks: dict[str, dict] = {}
-        self.progress = {"running": False, "done": 0, "total": 0, "failed": 0, "current": ""}
+        self.progress = {"running": False}
         self.worker: threading.Thread | None = None
         self.activity_events: deque[dict] = deque(maxlen=24)
-        self.activity_at: float | None = None
-        self.stalled = False
+        self.queue_file = queue_file
+        self.queue_ids: list[str] = []
+        self.queue_options: dict = {}
+        self.queue_owner: tuple[str, str] = ("", "")
+        self.active: dict[str, dict] = {}
+        self.paused = False
+        self.stopping = False
+        self.queue_changed = threading.Condition(LOCK)
         self.last_check = 0.0
         self.health_worker: threading.Thread | None = None
         self.artifacts: dict[str, dict] = {}
         self.artifacts_at = 0.0
-        try:
-            self.db: dict[str, dict] = json.loads(PROGRESS.read_text(encoding="utf-8"))
-        except Exception:
-            self.db = {}
         cli.log = self.log
         wh.log = self.log
 
     # ---------------------------------------------------------------- helpers
     def log(self, *parts: object) -> None:
-        text = " ".join(str(p) for p in parts).replace("\n", " ")
+        text = " ".join(safe_log_text(p) for p in parts).replace("\n", " ")
         with LOCK:
             self.logs.append(time.strftime("%H:%M:%S ") + text[:240])
 
@@ -132,14 +149,18 @@ class App:
         cli.ORIGIN, cli.API = self.base, self.base + "/api-2.0"
         try:
             self.ck = cli.load_cookies(str(self.cookies))
-            me = cli.api_get("/users/me/?fields[user]=display_name", self.ck)
+            me = cli.api_get("/users/me/?fields[user]=id,display_name", self.ck)
             self.user = me.get("display_name") or "?"
+            self.user_id = str(me.get("id") or self.user)
             self.save()
             self.log(f"session ok: {self.user} @ {self.base}")
             self.check_health(force=True)
+            with LOCK:
+                if self.queue_open() and not self.paused and self._queue_session_ready():
+                    self._launch_queue()
             return {"ok": True, "user": self.user, "base": self.base}
         except Exception as exc:
-            self.ck, self.user = "", ""
+            self.ck, self.user, self.user_id = "", "", ""
             msg = str(exc)
             if "403" in msg or "401" in msg:
                 msg += " — cookies expired or exported without the HttpOnly access_token; re-export from a logged-in browser"
@@ -227,8 +248,8 @@ class App:
         if not self.ck:
             return {"ok": False, "error": "Import cookies first"}
         with LOCK:
-            if self.progress["running"]:
-                return {"ok": False, "error": "Wait for the active download to finish"}
+            if self.queue_open():
+                return {"ok": False, "error": "Finish or stop the queue before loading another course"}
         try:
             slug = cli.lecture_url_from_arg(text)
             course = cli.api_get(f"/courses/{slug}/?fields[course]=id,title,url", self.ck)
@@ -259,13 +280,18 @@ class App:
                     "caption_languages": list(cli.selected_captions(asset)) if "captions" in asset else None,
                 })
             with LOCK:
-                if self.progress["running"]:
-                    return {"ok": False, "error": "Wait for the active download to finish"}
+                if self.queue_open():
+                    return {"ok": False, "error": "Finish or stop the queue before loading another course"}
+                self.queue_ids = []
+                self.queue_options = {}
+                self.queue_owner = (self.base, self.user_id or self.user)
+                self.paused = self.stopping = False
                 self.course = {"id": cid, "title": course.get("title") or cid}
                 self.rows = rows
                 self.by_id = {r["id"]: r for r in rows}
                 self.artifacts, self.artifacts_at = {}, 0.0
-                self.progress = {"running": False, "done": 0, "total": 0, "failed": 0, "current": ""}
+                self.progress = {"running": False}
+                self._save_queue()
             drm = sum(1 for r in rows if r["drm"])
             self.log(f"loaded {len(rows)} items ({drm} DRM)")
             return {"ok": True, "count": len(rows), "drm": drm}
@@ -274,116 +300,292 @@ class App:
             return {"ok": False, "error": str(exc)}
 
     # -------------------------------------------------------------- download
-    def start_download(self, ids: list[str], options: dict | None = None) -> dict:
-        opts = options or {}
+    def queue_open(self) -> bool:
+        return bool(self.active or any(self.by_id[key]["status"] == "queued" for key in self.queue_ids))
+
+    @staticmethod
+    def parallelism(value) -> int:
+        try:
+            return min(MAX_PARALLEL, max(1, int(value)))
+        except (ValueError, TypeError, OverflowError):
+            return DEFAULT_PARALLEL
+
+    def _save_queue(self) -> None:
+        if self.queue_file is None:
+            return
+        payload = {"version": 1, "course": self.course, "output": str(self.output),
+                   "owner": self.queue_owner, "rows": self.rows, "ids": self.queue_ids,
+                   "options": self.queue_options, "paused": self.paused, "stopping": self.stopping}
+        temp = self.queue_file.with_name(f".{self.queue_file.name}.{os.getpid()}.tmp")
+        try:
+            self.queue_file.parent.mkdir(parents=True, exist_ok=True)
+            temp.write_text(json.dumps(payload), encoding="utf-8")
+            temp.replace(self.queue_file)
+        except OSError as exc:
+            self.log(f"Could not save the queue: {exc}")
+
+    def restore_queue(self) -> None:
+        if self.queue_file is None:
+            return
+        try:
+            saved = json.loads(self.queue_file.read_text(encoding="utf-8"))
+            if (saved["version"] != 1 or not saved["course"]
+                    or Path(saved["output"]).resolve() != self.output.resolve()):
+                return
+            by_id = {str(row["id"]): row for row in saved["rows"]}
+            ids = list(dict.fromkeys(str(key) for key in saved["ids"]))
+            if any(key not in by_id for key in ids):
+                return
+            options = saved["options"]
+            owner = tuple(saved["owner"])
+        except (OSError, ValueError, TypeError, KeyError):
+            return
+
         with LOCK:
-            if self.worker and self.worker.is_alive():
-                return {"ok": False, "error": "A download is already running"}
-            candidates = self.by_id if opts.get("resume") else dict.fromkeys(ids)
-            picked = [self.by_id[i] for i in candidates
-                      if i in self.by_id and self.pending_artifacts(self.by_id[i], opts)]
+            self.course, self.rows, self.by_id = saved["course"], list(by_id.values()), by_id
+            self.queue_ids, self.queue_options, self.queue_owner = ids, options, owner
+            self.progress = {"running": False}
+            for key in ids:
+                if by_id[key]["status"] not in QUEUE_FINISHED:
+                    by_id[key]["status"] = "cancelled" if saved.get("stopping") else "queued"
+            self.paused = bool(saved["paused"] or not options.get("auto_resume", True))
+            if self.queue_open() and not self.paused and self._queue_session_ready():
+                self._launch_queue()
+            if self.queue_open():
+                self.log("Recovered the saved download queue")
+
+    def _queue_session_ready(self) -> bool:
+        return bool(self.ck and self.queue_owner == (self.base, self.user_id or self.user))
+
+    def _launch_queue(self) -> None:
+        if not self.progress["running"]:
+            self.progress["running"] = True
+            self.worker = threading.Thread(target=self._run_queue, daemon=True)
+            self.worker.start()
+
+    def start_download(self, ids: list[str], options: dict | None = None) -> dict:
+        options = options or {}
+        opts = {key: bool(options.get(key, True)) for key in (*ARTIFACT_OPTIONS.values(),
+                                                             "auto_retry", "auto_resume")}
+        opts.update(force=bool(options.get("force")), parallel=self.parallelism(options.get("parallel")))
+        resume = bool(options.get("resume"))
+        with LOCK:
+            if self.queue_open() or self.progress["running"]:
+                return {"ok": False, "error": "Use the controls in Download activity for the current queue"}
+            if not self.ck:
+                return {"ok": False, "error": "Import cookies first"}
+            candidates = self.by_id if resume else dict.fromkeys(ids)
+            picked = [i for i in candidates if i in self.by_id and self.pending_artifacts(self.by_id[i], opts)]
             if not picked:
                 return {"ok": False, "error": "No missing files for the selected types"
-                        if opts.get("resume") else "No files to download for the selection"}
-            self.progress = {"running": True, "done": 0, "total": len(picked),
-                             "failed": 0, "current": "", "phase": "Preparing"}
-            self.worker = threading.Thread(target=self._run, args=(picked, opts), daemon=True)
-            self.worker.start()
+                        if resume else "No files to download for the selection"}
+            self.queue_ids, self.queue_options = picked, opts
+            self.queue_owner = (self.base, self.user_id or self.user)
+            self.paused = self.stopping = False
+            self.progress = {"running": False}
+            for row in self.rows:
+                row["status"] = ""
+                row.pop("error", None)
+            for key in picked:
+                self.by_id[key]["status"] = "queued"
+            self._save_queue()
+            self._launch_queue()
             return {"ok": True, "count": len(picked)}
 
-    def _heartbeat(self, phase: str | None = None) -> None:
-        with LOCK:
-            self.activity_at = time.monotonic()
-            self.stalled = False
-            if phase:
-                self.progress["phase"] = phase
+    def queue_action(self, action: str, options: dict) -> dict:
+        with self.queue_changed:
+            if action == "settings":
+                if self.queue_ids:
+                    self.queue_options.update(
+                        parallel=self.parallelism(options.get("parallel")),
+                        auto_retry=bool(options.get("auto_retry", True)),
+                        auto_resume=bool(options.get("auto_resume", True)),
+                    )
+            elif action == "pause" and self.queue_open() and not self.stopping:
+                self.paused = True
+                self.log("Queue paused")
+            elif (action == "resume" and self.queue_open() and not self.active and not self.stopping
+                  and (self.paused or not self.progress["running"])):
+                if not self._queue_session_ready():
+                    return {"ok": False, "error": "Load the Udemy session that created this queue first"}
+                self.paused = False
+                self._launch_queue()
+                self.log("Queue resumed")
+            elif action == "stop" and self.queue_open() and not self.stopping:
+                self.stopping = True
+                self.paused = True
+                for key in self.queue_ids:
+                    if self.by_id[key]["status"] == "queued":
+                        self.by_id[key]["status"] = "cancelled"
+                if not self.active:
+                    self.paused = self.stopping = False
+                self.log("Queue stopped")
+            elif action == "retry" and not self.queue_open():
+                failed = [key for key in self.queue_ids if self.by_id[key]["status"] == "fail"]
+                if not failed or not self._queue_session_ready():
+                    return {"ok": False, "error": "No failed downloads available to retry with this session"}
+                for key in failed:
+                    self.by_id[key]["status"] = "queued"
+                self.paused = self.stopping = False
+                self._launch_queue()
+            else:
+                return {"ok": False, "error": "This action is unavailable in the current queue state"}
+            self._save_queue()
+            self.queue_changed.notify_all()
+            return {"ok": True}
 
-    def _event(self, kind: str, message: str) -> None:
-        event = {"id": uuid4().hex, "kind": kind, "message": message,
-                 "title": self.progress["current"], "at": time.time()}
+    def _check_pause(self) -> None:
+        with LOCK:
+            if self.paused:
+                raise cli.DownloadPaused()
+
+    def _heartbeat(self, key: str, phase: str | None = None) -> None:
+        with LOCK:
+            self._check_pause()
+            item = self.active[key]
+            item.update(activity_at=time.monotonic(), stalled=False)
+            if phase:
+                item["phase"] = phase
+
+    def _event(self, kind: str, message: str, key: str) -> None:
+        title = self.by_id[key]["title"]
+        event = {"id": uuid4().hex, "kind": kind, "message": message, "title": title, "at": time.time()}
         self.activity_events.append(event)
         if kind == "stalled":
             self.progress["last_stall"] = event
-        self.log(message, self.progress["current"])
+        self.log(message, title)
 
     def activity(self) -> dict:
         with LOCK:
-            if (self.activity_at is not None and not self.stalled
-                    and time.monotonic() - self.activity_at >= STALL_SECONDS):
-                self.stalled = True
-                self._event("stalled", f"No download progress for {STALL_SECONDS} seconds")
-            return {"events": list(self.activity_events), "stalled": self.stalled}
+            now = time.monotonic()
+            if not self.paused:
+                for key, item in self.active.items():
+                    last = item["activity_at"]
+                    if last is not None and not item["stalled"] and now - last >= STALL_SECONDS:
+                        item["stalled"] = True
+                        self._event("stalled", f"No download progress for {STALL_SECONDS} seconds", key)
+            return {"events": list(self.activity_events),
+                    "stalled": not self.paused and any(item["stalled"] for item in self.active.values())}
 
     def course_dir(self) -> Path:
         """Course folder, whether `output` is the download root or the course folder itself."""
         title = cli.safe_name(self.course["title"], 70)
         return self.output if self.output.name == title else self.output / title
 
-    def _run(self, picked: list[dict], opts: dict) -> None:
+    def _run_queue(self) -> None:
         target = self.course_dir()
+        with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as pool, self.queue_changed:
+            while self.queue_open() and (not self.paused or self.active):
+                if not self.paused:
+                    slots = self.queue_options["parallel"] - len(self.active)
+                    pending = [key for key in self.queue_ids if self.by_id[key]["status"] == "queued"]
+                    for key in pending[:max(0, slots)]:
+                        self.by_id[key]["status"] = "working"
+                        self.active[key] = {"title": self.by_id[key]["title"], "phase": "Preparing",
+                                            "attempt": 0, "activity_at": None, "stalled": False}
+                        pool.submit(self._run_item, key, target, dict(self.queue_options))
+                self.queue_changed.wait()
+            self.progress["running"] = False
+            if not self.queue_open():
+                self.paused = self.stopping = False
+                complete = sum(self.by_id[key]["status"] == "ok" for key in self.queue_ids)
+                failures = sum(self.by_id[key]["status"] == "fail" for key in self.queue_ids)
+                self.log(f"Queue ended: {complete} downloaded, {failures} failed")
+            self._save_queue()
+
+    def _run_item(self, key: str, target: Path, opts: dict) -> None:
+        row = self.by_id[key]
+        status = "fail"
+        try:
+            job = {"id": key, "title": row["title"], "section": row["section"],
+                   "index": int(row["label"].split(".")[-1]), "course_id": self.course["id"],
+                   "asset_type": "Video" if row["kind"] == "video" else "Article",
+                   "raw": {"id": key}}
+            status = self._download_item(job, target, opts)
+        except cli.DownloadPaused:
+            status = "queued"
+        except (Exception, SystemExit) as exc:
+            with LOCK:
+                status = "cancelled" if self.stopping else "queued" if self.paused else "fail"
+                if status == "fail":
+                    row["error"] = safe_log_text(exc)
+                    self._event("failed", f"Download failed: {row['error']}", key)
+        finally:
+            with self.queue_changed:
+                row["status"] = "cancelled" if self.stopping and status != "ok" else status
+                if row["status"] != "fail":
+                    row.pop("error", None)
+                self.active.pop(key)
+                self.artifacts_at = 0
+                self._save_queue()
+                self.queue_changed.notify_all()
+
+    def _download_item(self, job, target, opts) -> str:
+        key = job["id"]
         args = SimpleNamespace(cdm=self.cdm, keys=[], mp4decrypt=self.mp4decrypt,
                                ffmpeg="ffmpeg", keep=False)
-        retries = MAX_RETRIES if opts.get("auto_retry", True) else 0
-        try:
-            for index, row in enumerate(picked):
-                with LOCK:
-                    self.progress.update(current=row["title"], done=index)
-                    row["status"] = "working"
-                job = {"id": row["id"], "title": row["title"], "section": row["section"],
-                       "index": int(row["label"].split(".")[-1]), "course_id": self.course["id"],
-                       "asset_type": "Video" if row["kind"] == "video" else "Article",
-                       "raw": {"id": row["id"]}}
-                failure = self._download_item(job, target, opts, args, retries)
-                with LOCK:
-                    self.activity_at = None
-                    self.stalled = False
-                    row["status"] = "fail" if failure else "ok"
-                    if failure:
-                        self.progress["failed"] += 1
-                        self._event("failed", failure)
-        finally:
-            with LOCK:
-                self.activity_at = None
-                self.stalled = False
-                self.progress.update(running=False, done=len(picked), current="", phase="")
-            self._scan_artifacts(force=True)
-            self.log(f"Batch finished: {len(picked) - self.progress['failed']}/{len(picked)} complete")
 
-    def _download_item(self, job, target, opts, args, retries: int) -> str | None:
-        for attempt in range(retries + 1):
+        def progress(phase=None):
+            self._heartbeat(key, phase)
+
+        for attempt in range(MAX_RETRIES + 1):
             with LOCK:
-                self.progress.update(attempt=attempt + 1, max_attempts=retries + 1)
-                self._heartbeat("Downloading")
+                self.active[key]["attempt"] = attempt + 1
+                progress("Downloading")
             try:
-                run_opts = dict(opts, strict=True, on_progress=self._heartbeat)
-                result = cli.download_lecture(job, self.ck, target, 8, True, run_opts)
+                segment_workers = min(8, 12 // opts["parallel"])
+                result = cli.download_lecture(job, self.ck, target, segment_workers, True,
+                                              dict(opts, strict=True, on_progress=progress,
+                                                   check_pause=self._check_pause))
                 if result.get("status") == "drm":
                     with LOCK:
-                        self.activity_at = None
-                        self.stalled = False
-                        self.progress["phase"] = "Processing video"
+                        self.active[key].update(activity_at=None, stalled=False, phase="Processing video")
                     if not wh.process_job(Path(result["path"]), args):
-                        return "Video processing failed"
-                if result.get("status") in ("drm", "done", "exists", "ok", "page", "extras", "skipped"):
-                    return None
-                return f"Download failed: {result.get('detail') or result.get('status')}"
+                        raise RuntimeError("Video processing failed")
+                result_status = result.get("status")
+                if result_status in ("exists", "skipped"):
+                    return "skipped"
+                if result_status in ("drm", "done", "ok", "page", "extras"):
+                    return "ok"
+                raise RuntimeError(result.get("detail") or result_status or "Unknown error")
+            except cli.DownloadPaused:
+                raise
             except Exception as exc:
-                with LOCK:
+                with self.queue_changed:
                     self.activity()
-                    self.activity_at = None
-                    if attempt >= retries or not cli.retryable_error(exc):
-                        return f"Download failed: {exc}"
+                    item = self.active[key]
+                    item.update(activity_at=None, stalled=False)
+                    if self.paused:
+                        raise cli.DownloadPaused() from exc
+                    if (attempt >= MAX_RETRIES or not self.queue_options["auto_retry"]
+                            or not cli.retryable_error(exc)):
+                        raise
                     delay = 2 ** (attempt + 1)
-                    self.stalled = False
-                    self.progress["phase"] = f"Retrying in {delay}s"
-                    self._event("retry", f"Retry {attempt + 1}/{retries} in {delay}s")
-                time.sleep(delay)
-        return "Download failed"
+                    item["phase"] = f"Retrying in {delay}s"
+                    self._event("retry", f"Retry {attempt + 1}/{MAX_RETRIES} in {delay}s", key)
+                    self.queue_changed.wait_for(lambda: self.paused, timeout=delay)
+
+    def queue_progress(self) -> dict:
+        activity = self.activity()
+        statuses = [self.by_id[key]["status"] for key in self.queue_ids]
+        active = [{field: item[field] for field in ("title", "phase", "attempt", "stalled")} | {"id": key}
+                  for key, item in self.active.items()]
+        pending = self.queue_open()
+        waiting_session = pending and not self._queue_session_ready()
+        return dict(self.progress, running=bool(self.active or pending and not self.paused and not waiting_session),
+                    paused=self.paused and pending, stopping=self.stopping, waiting_session=waiting_session,
+                    locked=pending, active=active, queued=statuses.count("queued"),
+                    done=sum(status in QUEUE_FINISHED for status in statuses), total=len(statuses),
+                    complete=statuses.count("ok"), failed=statuses.count("fail"),
+                    skipped=statuses.count("skipped"), cancelled=statuses.count("cancelled"),
+                    parallel=self.queue_options.get("parallel", DEFAULT_PARALLEL),
+                    auto_retry=self.queue_options.get("auto_retry", True),
+                    auto_resume=self.queue_options.get("auto_resume", True),
+                    stalled=activity["stalled"])
 
     # ------------------------------------------------------------------ views
     def state(self) -> dict:
         with LOCK:
-            activity = self.activity()
             return {
                 "session": {"ok": bool(self.user), "user": self.user, "base": self.base,
                             "cookies": str(self.cookies)},
@@ -392,7 +594,7 @@ class App:
                 "output": str(self.output),
                 "cdm": str(self.cdm),
                 "mp4decrypt": self.mp4decrypt or "",
-                "progress": dict(self.progress, stalled=activity["stalled"]),
+                "progress": self.queue_progress(),
                 "logs": list(self.logs)[-12:],
             }
 
@@ -555,7 +757,7 @@ class App:
                 "dirs": dirs}
 
 
-APP = App()
+APP = App(Path(os.environ.get("UDEMY_APP_QUEUE") or QUEUE_FILE))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -596,7 +798,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, file.read_bytes(), mime)
             return
         if url.path == "/api/health":
-            self._json({"service": self.server_version})
+            self._json({"service": self.server_version, "pid": os.getpid()})
             return
         if url.path == "/api/activity":
             self._json(APP.activity())
@@ -659,15 +861,16 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/session":
                 with LOCK:
                     result = ({"ok": False, "error": "Wait for the active download to finish"}
-                              if APP.progress["running"] else APP.use_session(data.get("path", "")))
+                              if APP.active or APP.progress["running"] and not APP.paused
+                              else APP.use_session(data.get("path", "")))
                 self._json(result)
             elif path == "/api/course":
                 self._json(APP.load_course(data.get("url", "")))
             elif path == "/api/output":
                 target = Path(data.get("path", "")).expanduser()
                 with LOCK:
-                    if APP.progress["running"]:
-                        self._json({"ok": False, "error": "Wait for the active download to finish"})
+                    if APP.queue_open():
+                        self._json({"ok": False, "error": "Finish or stop the queue before changing the output folder"})
                         return
                     target.mkdir(parents=True, exist_ok=True)
                     APP.output = target
@@ -678,6 +881,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/download":
                 ids = [str(i) for i in data.get("ids", [])]
                 self._json(APP.start_download(ids, data.get("options") or {}))
+            elif path == "/api/queue":
+                self._json(APP.queue_action(data.get("action", ""), data.get("options") or {}))
             elif path == "/api/open":
                 self._json(APP.open_file(data.get("path", "")))
             elif path == "/api/refresh":
@@ -699,12 +904,54 @@ class Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+class QueueInUse(Exception):
+    pass
+
+
+@contextmanager
+def queue_lock(path: Path):
+    """Keep two local backends from writing the same saved queue."""
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise QueueInUse from exc
+            raise
+        yield
+
+
 def main() -> int:
-    server = Server(("127.0.0.1", PORT), Handler)
+    try:
+        with queue_lock(APP.queue_file):
+            with Server(("127.0.0.1", PORT), Handler) as server:
+                endpoint = APP.queue_file.with_suffix(APP.queue_file.suffix + ".endpoint.json")
+                temp = endpoint.with_suffix(".tmp")
+                temp.write_text(json.dumps({"port": server.server_port, "pid": os.getpid()}),
+                                encoding="utf-8")
+                temp.replace(endpoint)
+                return serve(server)
+    except QueueInUse:
+        print("The saved download queue is already open in another backend.", file=sys.stderr)
+        return BACKEND_IN_USE
+
+
+def serve(server: Server) -> int:
     APP.check_health(force=True)
     if APP.cookies.is_file():
         APP.use_session(str(APP.cookies))
-    url = f"http://127.0.0.1:{PORT}"
+    APP.restore_queue()
+    url = f"http://127.0.0.1:{server.server_port}"
     print(f"udemy app: {url}")
     if not os.environ.get("UDEMY_APP_NO_BROWSER"):
         try:

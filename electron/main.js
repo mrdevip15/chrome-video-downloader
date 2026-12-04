@@ -5,6 +5,7 @@ const http = require("http");
 const net = require("net");
 const path = require("path");
 const fs = require("fs");
+const os = require("os");
 
 const ROOT = path.resolve(__dirname, "..");
 const IS_WIN = process.platform === "win32";
@@ -15,9 +16,13 @@ const ENTRY = path.join(ROOT, "tools", "app.py");
 
 let child = null;
 let win = null;
+const DEFAULT_PORT = 8765;
 const configuredPort = Number(process.env.UDEMY_APP_PORT);
-let port = Number.isInteger(configuredPort) && configuredPort > 0 && configuredPort < 65536
-  ? configuredPort : 8765;
+const requestedPort = validPort(configuredPort) ? configuredPort : DEFAULT_PORT;
+const queueFile = path.resolve(process.env.UDEMY_APP_QUEUE || path.join(os.homedir(), ".udemy-cli", "desktop-queue.json"));
+const endpointFile = queueFile + ".endpoint.json";
+let port = requestedPort;
+let backendExit = null;
 let ownsBackend = false;
 let activityTimer;
 let quitting = false;
@@ -62,15 +67,25 @@ async function pollActivity() {
 function freePort(start) {
   return new Promise((resolve) => {
     const server = net.createServer();
-    server.once("error", () => resolve(freePort(start + 1)));
-    server.once("listening", () => server.close(() => resolve(start)));
+    server.once("error", () => {
+      if (start !== 0) resolve(freePort(0));
+      else resolve(null);
+    });
+    server.once("listening", () => {
+      const { port: available } = server.address();
+      server.close(() => resolve(available));
+    });
     server.listen(start, "127.0.0.1");
   });
 }
 
-function getJson(p) {
+function validPort(candidate) {
+  return Number.isInteger(candidate) && candidate > 0 && candidate < 65536;
+}
+
+function getJson(p, targetPort = port, timeout = 1500) {
   return new Promise((resolve) => {
-    const req = http.get({ host: "127.0.0.1", port, path: p, timeout: 1500 }, (res) => {
+    const req = http.get({ host: "127.0.0.1", port: targetPort, path: p, timeout }, (res) => {
       let body = "";
       res.on("data", (d) => (body += d));
       res.on("end", () => {
@@ -89,13 +104,61 @@ function getJson(p) {
   });
 }
 
-async function waitReady(tries = 80) {
-  for (let i = 0; i < tries; i++) {
-    const health = await getJson("/api/health");
-    if (health?.service === "udemy-app/1") return true;
-    await new Promise((r) => setTimeout(r, 300));
+async function registeredBackend() {
+  let endpoint;
+  try {
+    endpoint = JSON.parse(await fs.promises.readFile(endpointFile, "utf8"));
+  } catch {
+    return null;
   }
-  return null;
+  if (!validPort(endpoint?.port) || !Number.isInteger(endpoint.pid)) return null;
+  const health = await getJson("/api/health", endpoint.port, 400);
+  return health?.service === "udemy-app/1" && health.pid === endpoint.pid ? endpoint.port : null;
+}
+
+async function legacyBackend() {
+  // Previous desktop builds did not publish their queue port. Only the default
+  // queue can adopt one of those listeners.
+  if (process.env.UDEMY_APP_QUEUE) return null;
+  const ports = new Set([requestedPort, ...Array.from({length: 16}, (_, index) => DEFAULT_PORT + index)]);
+  const results = await Promise.all([...ports].map(async (candidate) => {
+    const health = await getJson("/api/health", candidate, 400);
+    if (health?.service !== "udemy-app/1" || health.pid != null) return null;
+    const state = await getJson("/api/state", candidate, 650);
+    return typeof state?.progress?.parallel === "number" ? candidate : null;
+  }));
+  return results.find((candidate) => candidate !== null) ?? null;
+}
+
+async function connectBackend() {
+  const existing = await registeredBackend() ?? await legacyBackend();
+  if (existing !== null) {
+    port = existing;
+    return true;
+  }
+
+  const available = await freePort(requestedPort);
+  if (available === null) return false;
+  port = available;
+  startBackend();
+  for (let i = 0; i < 80 && !quitting; i++) {
+    const registered = await registeredBackend();
+    if (registered !== null) {
+      port = registered;
+      return true;
+    }
+    if (backendExit !== null && backendExit !== 73) return false;
+    if (backendExit === 73 && i % 5 === 0) {
+      const legacy = await legacyBackend();
+      if (legacy !== null) {
+        port = legacy;
+        return true;
+      }
+    }
+    // The competing process may have acquired the lock but still be signing in.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  return false;
 }
 
 function pythonBin() {
@@ -104,11 +167,13 @@ function pythonBin() {
 }
 
 function startBackend() {
+  backendExit = null;
   child = spawn(pythonBin(), [ENTRY], {
     cwd: ROOT,
     env: {
       ...process.env,
       UDEMY_APP_PORT: String(port),
+      UDEMY_APP_QUEUE: queueFile,
       UDEMY_APP_NO_BROWSER: "1",
       PYTHONUNBUFFERED: "1",
     },
@@ -118,10 +183,14 @@ function startBackend() {
   ownsBackend = true;
   child.stdout.on("data", (d) => process.stdout.write(`[backend] ${d}`));
   child.stderr.on("data", (d) => process.stderr.write(`[backend] ${d}`));
-  child.on("error", (error) => process.stderr.write(`[backend] ${error.message}\n`));
+  child.on("error", (error) => {
+    backendExit = -1;
+    process.stderr.write(`[backend] ${error.message}\n`);
+  });
   child.on("exit", (code) => {
     child = null;
-    if (win && !win.isDestroyed()) {
+    backendExit = code ?? -1;
+    if (backendExit !== 73 && win && !win.isDestroyed()) {
       win.webContents.executeJavaScript(
         `document.body.insertAdjacentHTML('beforeend','<div style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#0b0f14;color:#ef4444;font:14px system-ui">backend exited (code ${code})</div>')`
       ).catch(() => {});
@@ -160,11 +229,12 @@ async function createWindow() {
       )
   );
 
-  const state = await waitReady();
-  if (!state) {
+  if (!await connectBackend()) {
     dialog.showErrorBox(
       "Backend failed",
-      `Python backend did not answer on 127.0.0.1:${port}.\n\nCheck that .venv exists and tools/app.py runs.`
+      backendExit === 73
+        ? "Another backend holds the download queue, but its local endpoint could not be reached."
+        : `The local download backend could not start on port ${port}. Check the terminal output for details.`
     );
     app.quit();
     return;
@@ -181,23 +251,26 @@ async function createWindow() {
   win.on("closed", () => (win = null));
 }
 
-app.whenReady().then(async () => {
-  const existing = (await getJson("/api/health"))?.service === "udemy-app/1";
-
-  if (!existing) {
-    port = await freePort(port);
-    startBackend();
-  }
-  await createWindow();
-  if (!quitting) pollActivity();
-
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    }
   });
-});
+  app.whenReady().then(async () => {
+    await createWindow();
+    if (!quitting) pollActivity();
+    app.on("activate", () => {
+      if (!win && !quitting) createWindow();
+    });
+  });
+}
 
 app.on("window-all-closed", () => {
-  stopBackend();
   if (process.platform !== "darwin") app.quit();
 });
 

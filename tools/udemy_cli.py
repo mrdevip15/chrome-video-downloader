@@ -232,6 +232,10 @@ def pick_variant(master: str, max_height: int | None = None) -> str:
     return best_uri or (lines[-1] if lines else "")
 
 
+class DownloadPaused(Exception):
+    pass
+
+
 def retryable_error(error: Exception) -> bool:
     if isinstance(error, urllib.error.HTTPError):
         return error.code in (408, 425, 429, 500, 502, 503, 504)
@@ -241,6 +245,8 @@ def retryable_error(error: Exception) -> bool:
 
 
 def transfer(req: urllib.request.Request, target: Path, progress=None) -> None:
+    if progress:
+        progress()
     temp = target.with_name(target.name + ".part")
     try:
         with urllib.request.urlopen(req, timeout=35) as response, temp.open("wb") as out:
@@ -269,6 +275,8 @@ def fetch_playlist(url: str, work_dir: Path, ck: str, workers: int, progress=Non
     headers = {"Cookie": ck, "User-Agent": UA, "Referer": f"{ORIGIN}/"}
 
     def get_text(target: str) -> str:
+        if progress:
+            progress()
         req = urllib.request.Request(target, headers=headers)
         with urllib.request.urlopen(req, timeout=35) as r:
             text = r.read().decode("utf-8", "replace")
@@ -537,7 +545,7 @@ def save_extras(asset: dict, folder: Path, stem: str, ck: str, langs: set[str] |
     return saved
 
 
-def mux_with_progress(cmd: list[str], target: Path, progress, idle_timeout: int = 35):
+def mux_with_progress(cmd: list[str], target: Path, progress, check_pause=None, idle_timeout: int = 35):
     if not progress:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
     started = last_write = time.monotonic()
@@ -547,6 +555,8 @@ def mux_with_progress(cmd: list[str], target: Path, progress, idle_timeout: int 
             try:
                 while proc.poll() is None:
                     time.sleep(0.25)
+                    if check_pause:
+                        check_pause()
                     size = target.stat().st_size if target.exists() else 0
                     now = time.monotonic()
                     if size > last_size:
@@ -650,6 +660,8 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
         try:
             files = drm_tracks(src, stem, folder, ck, seg_workers)
         except Exception as exc:
+            if strict and retryable_error(exc):
+                raise
             return {"id": job["id"], "title": stem, "status": "failed", "detail": f"segments: {exc}"}
 
         token = asset.get("media_license_token")
@@ -697,10 +709,10 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
         "-c", "copy", "-bsf:a", "aac_adtstoasc",
         str(tmp),
     ]
-    if progress:
-        progress("Muxing video")
     try:
-        proc = mux_with_progress(cmd, tmp, progress)
+        if progress:
+            progress("Muxing video")
+        proc = mux_with_progress(cmd, tmp, progress, opts.get("check_pause"))
     except Exception:
         tmp.unlink(missing_ok=True)
         raise

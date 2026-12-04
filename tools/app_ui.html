@@ -35,8 +35,14 @@
     </section>
     <section class="settings">
       <h2>Download settings</h2>
-      <label class="check"><input id="autoRetry" type="checkbox" checked> Auto-retry</label>
-      <p class="meta">Retry connection errors and stalled transfers up to twice.</p>
+      <div class="row"><label for="parallelDownloads">Concurrent downloads</label>
+        <select id="parallelDownloads" class="parallel-select">
+          <option value="1">1</option><option value="2">2</option><option value="3" selected>3</option>
+          <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+        </select>
+      </div>
+      <label class="check"><input id="autoRetry" type="checkbox" checked> Auto-retry temporary errors</label>
+      <label class="check"><input id="autoResume" type="checkbox" checked> Auto-resume on startup</label>
     </section>
     <details class="settings services" open>
       <summary>Service status</summary>
@@ -76,11 +82,11 @@
         <input id="search" type="search" aria-label="Filter lectures" placeholder="Filter lectures">
       </div>
       <div class="controls selection-bar">
-        <button id="selectAll" class="quiet">Select visible</button>
+        <button id="selectAll" class="quiet" title="Select all visible lectures">Select all</button>
         <button id="clearSelection" class="quiet">Clear</button>
         <span class="meta" id="visibleCount"></span>
         <span class="meta selection-count" id="selection">0 selected</span>
-        <button id="resumeBtn" disabled title="Download missing files in this course">Resume</button>
+        <button id="resumeBtn" disabled title="Download missing files in this course">Resume missing</button>
         <button id="dlBtn" class="primary" disabled>Download selected</button>
       </div>
       <div class="tablewrap">
@@ -114,12 +120,19 @@
     </section>
 
     <footer class="activity">
-      <div class="row">
+      <div class="row activity-header">
         <div><h2>Download activity</h2><p id="progressLabel" class="meta" role="status">Ready</p></div>
-        <span id="progressCount" class="meta"></span>
+        <div id="queueActions" class="queue-actions" aria-label="Download queue controls" hidden>
+          <button id="pauseQueue">Pause</button>
+          <button id="resumeQueue" class="primary" hidden>Resume queue</button>
+          <button id="retryQueue" hidden>Retry failed</button>
+          <button id="stopQueue" class="quiet" title="Stop queued downloads and keep completed files">Stop queue</button>
+        </div>
       </div>
+      <p id="progressCount" class="queue-count meta"></p>
+      <ul id="activeDownloads" class="active-downloads" aria-label="Active downloads" hidden></ul>
       <p id="stallNotice" class="stall-notice" role="status" hidden></p>
-      <progress id="progressBar" aria-label="Batch progress" value="0" max="1"></progress>
+      <progress id="progressBar" aria-label="Queue items processed" value="0" max="1"></progress>
       <details><summary>Activity log</summary><pre id="logs"></pre></details>
     </footer>
   </main>

@@ -100,8 +100,15 @@ npm start
 for `/api/state`, then loads the UI in a native window. It reuses an already-running
 backend if one answers on port 8765, and kills the child it spawned on exit.
 
-In the desktop app, **Resume** queues missing files for the enabled file types.
-**Auto-retry** retries temporary errors twice with 2- and 4-second delays.
+In the desktop app, **Resume missing** queues missing files for the enabled
+file types. The queue runs three lecture downloads concurrently by default.
+Set the limit from 1 to 6 in **Download settings**. **Pause** stops new starts
+and returns in-progress work to the queue at its next checkpoint. **Stop queue**
+keeps completed files and removes the remaining work from the current queue.
+**Auto-resume** recovers an interrupted queue when the same Udemy account
+reconnects. A manually paused queue stays paused. Recovery restarts unfinished
+transfers and reuses completed files. **Retry failed** runs only failed entries,
+while **Auto-retry** retries temporary errors twice with 2- and 4-second delays.
 After 30 seconds without transfer progress, the activity panel shows a stall and
 Electron requests a desktop notification. For an unpackaged Windows install, pin
 `electron/node_modules/electron/dist/electron.exe` to Start if Windows does not
