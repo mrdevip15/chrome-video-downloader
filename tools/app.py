@@ -217,11 +217,17 @@ class App:
                 asset = job["raw"].get("asset") or {}
                 if job["section"] not in sections:
                     sections[job["section"]] = len(sections) + 1
+                resources = [{
+                    "id": str(s.get("id") or ""),
+                    "title": s.get("title") or s.get("filename") or f'Resource {s.get("id")}',
+                    "type": s.get("asset_type") or "File",
+                } for s in (job["raw"].get("supplementary_assets") or [])]
                 rows.append({
                     "id": str(job["id"]), "section": job["section"],
                     "label": f'{sections[job["section"]]:02d}.{job["index"]:02d}',
                     "title": job["title"], "kind": kind,
                     "drm": bool(asset.get("course_is_drmed")), "status": "",
+                    "resources": resources,
                 })
             with LOCK:
                 self.course = {"id": cid, "title": course.get("title") or cid}
@@ -363,7 +369,8 @@ class App:
                 suffix = p.suffix.lower()
                 if suffix in SKIP_SUFFIXES or ".enc." in p.name or p.name.endswith(".dec.mp4"):
                     continue
-                if ext and suffix.lstrip(".") != ext and FILE_KINDS.get(suffix) != ext:
+                exts = [e.strip() for e in ext.split(",") if e.strip()]
+                if exts and suffix.lstrip(".") not in exts and FILE_KINDS.get(suffix) not in exts:
                     continue
                 if q and q not in p.name.lower():
                     continue
@@ -464,6 +471,25 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/browse":
             path = parse_qs(url.query).get("path", [""])[0]
             self._json(APP.browse(path or str(APP.output)))
+            return
+        if url.path == "/api/lectureinfo":
+            lid = parse_qs(url.query).get("id", [""])[0]
+            if not APP.ck or not APP.course or not lid:
+                self._json({"resources": []})
+                return
+            try:
+                q = ("fields[lecture]=id,title,supplementary_assets&"
+                     "fields[asset]=title,filename,asset_type,external_url")
+                d = cli.api_get(
+                    f'/users/me/subscribed-courses/{APP.course["id"]}/lectures/{lid}/?{q}', APP.ck)
+                res = [{
+                    "id": str(s.get("id") or ""),
+                    "title": s.get("title") or s.get("filename") or f'Resource {s.get("id")}',
+                    "type": s.get("asset_type") or "File",
+                } for s in (d.get("supplementary_assets") or [])]
+                self._json({"resources": res})
+            except Exception as exc:
+                self._json({"resources": [], "error": str(exc)})
             return
         if url.path == "/api/files":
             query = parse_qs(url.query)

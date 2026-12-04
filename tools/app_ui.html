@@ -83,6 +83,14 @@
   .chip{padding:4px 9px;border:1px solid var(--line);border-radius:99px;cursor:pointer;
         background:#0d1319;color:var(--muted);font-size:11px}
   .chip.on{border-color:var(--accent);color:var(--accent)}
+  td.files{position:relative}
+  .resbtn{font-size:10px;padding:3px 7px;border:1px solid #6d28d9;border-radius:99px;
+          color:#c4b5fd;background:#2e1065;cursor:pointer}
+  .resmenu{position:absolute;top:26px;left:6px;z-index:30;min-width:270px;
+           background:#111820;border:1px solid #334155;border-radius:9px;padding:6px;
+           box-shadow:0 10px 30px #0009}
+  .resitem{padding:5px 8px;border-radius:6px;font-size:11px;display:flex;gap:7px;align-items:center}
+  .resitem:hover{background:#16222d}
   ::-webkit-scrollbar{width:10px;height:10px}
   ::-webkit-scrollbar-thumb{background:#1b2733;border-radius:99px}
   ::-webkit-scrollbar-track{background:transparent}
@@ -219,6 +227,7 @@
 const $ = (s) => document.querySelector(s);
 let rows = [], rowsById = new Map(), selected = new Set(), loadedCourse = null;
 let pickerCwd = "", pickerParent = "", lastSessionUser = "";
+let resourceNames = new Map();
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : {
@@ -301,6 +310,47 @@ function fileNames(r) {
   return parts.join(" · ") || `<span class="muted">—</span>`;
 }
 
+let openRes = -1;
+
+function filesCell(r, i) {
+  const res = r.resources || [];
+  let html = "";
+  if (res.length) {
+    html += `<button class="resbtn" onclick="toggleRes(event,${i})">Resources ${res.length} ▾</button>`;
+    if (openRes === i) {
+      html += `<div class="resmenu">` + res.map((s) => {
+        const icon = (s.type || "").toLowerCase() === "externallink" ? "↗" : "📎";
+        const label = (s.title || "resource").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+        return `<div class="resitem" title="${label}">${icon}<span>${label}</span></div>`;
+      }).join("") + `</div>`;
+    }
+  }
+  const names = fileNames(r);
+  if (names !== '<span class="muted">—</span>' || !res.length) {
+    html += `<div style="margin-top:3px">${names}</div>`;
+  }
+  return html;
+}
+
+async function toggleRes(ev, i) {
+  ev.stopPropagation();
+  const opening = openRes !== i;
+  openRes = opening ? i : -1;
+  if (opening) {
+    const r = rows[i];
+    const needsNames = (r.resources || []).some((s) => !s.title || /^Resource \d+$/.test(s.title));
+    if (needsNames) {
+      const info = await api(`/api/lectureinfo?id=${encodeURIComponent(r.id)}`);
+      if (info.resources && info.resources.length) {
+        r.resources = info.resources;
+        resourceNames.set(r.id, info.resources);
+        rowsById.set(r.id, r);
+      }
+    }
+  }
+  updateStatuses();
+}
+
 function renderRows() {
   const body = $("#rows");
   if (!rows.length) {
@@ -314,7 +364,7 @@ function renderRows() {
       <td class="t" title="${r.title.replace(/"/g, "&quot;")}">${r.title}</td>
       <td>${badge(r)}</td>
       <td class="st">${statusCell(r)}</td>
-      <td class="files">${fileNames(r)}</td>
+      <td class="files">${filesCell(r, i)}</td>
     </tr>`).join("");
   $("#cVideos").textContent = rows.filter((r) => r.kind === "video").length;
   $("#cArticles").textContent = rows.filter((r) => r.kind === "article").length;
@@ -329,7 +379,7 @@ function updateStatuses() {
     const st = tr.querySelector("td.st"), fl = tr.querySelector("td.files"),
           cb = tr.querySelector("input[type=checkbox]");
     if (st) st.innerHTML = statusCell(r);
-    if (fl) fl.innerHTML = fileNames(r);
+    if (fl) fl.innerHTML = filesCell(r, i);
     if (cb) cb.checked = selected.has(r.id);
   });
 }
@@ -392,6 +442,9 @@ async function loadCourse() {
 async function loadRows() {
   const res = await api("/api/rows");
   rows = res.rows || [];
+  rows.forEach((r) => {
+    if (resourceNames.has(r.id)) r.resources = resourceNames.get(r.id);
+  });
   rowsById = new Map(rows.map((r) => [r.id, r]));
   applyFilter();
 }
@@ -448,12 +501,30 @@ function setView(v) {
   document.querySelector("#rows").closest(".tablewrap").style.display = v === "lectures" ? "" : "none";
   $("#viewLectures").className = v === "lectures" ? "primary" : "ghost";
   $("#viewFiles").className = v === "files" ? "primary" : "ghost";
-  if (v === "files") loadFiles();
+  if (v === "files") { syncExtFromInclude(); loadFiles(); }
+}
+
+const EXT_FOR_KIND = {video: "mp4", srt: "subtitle", resources: "archive", pages: "page"};
+
+function syncIncludeFromExt(ext) {
+  for (const [id, k] of [["fVideo", "video"], ["fSrt", "srt"],
+                         ["fRes", "resources"], ["fPages", "pages"]]) {
+    $("#" + id).checked = !ext || EXT_FOR_KIND[k] === ext;
+  }
+  renderRows(); applyFilter();
+}
+
+function syncExtFromInclude() {
+  const kinds = includeKinds();
+  fileExt = kinds.length === 1 ? EXT_FOR_KIND[kinds[0]] : "";
+  document.querySelectorAll(".chip[data-ext]").forEach((b) =>
+    b.classList.toggle("on", (b.dataset.ext || "") === fileExt));
 }
 
 function pickExt(btn) {
   fileExt = btn.dataset.ext || "";
   document.querySelectorAll(".chip[data-ext]").forEach((b) => b.classList.toggle("on", b === btn));
+  syncIncludeFromExt(fileExt);
   loadFiles();
 }
 
@@ -489,7 +560,12 @@ function renderFiles(files) {
 
 async function loadFiles() {
   const q = $("#fileSearch").value.trim();
-  const res = await api(`/api/files?ext=${encodeURIComponent(fileExt)}&q=${encodeURIComponent(q)}`);
+  let ext = fileExt;
+  if ($("#fOnlyHave").checked) {
+    const kinds = includeKinds();
+    ext = kinds.map((k) => EXT_FOR_KIND[k]).join(",");
+  }
+  const res = await api(`/api/files?ext=${encodeURIComponent(ext)}&q=${encodeURIComponent(q)}`);
   renderFiles(res.files || []);
 }
 
@@ -513,7 +589,14 @@ async function refreshLoop() {
 });
 setView("lectures");
 if (new URLSearchParams(location.search).get("view") === "files") setTimeout(() => setView("files"), 50);
-loadRows().then(() => { if (rows.length) { renderRows(); applyFilter(); } });
+loadRows().then(() => {
+  if (rows.length) { renderRows(); applyFilter(); }
+  const resId = new URLSearchParams(location.search).get("res");
+  if (resId) {
+    const i = rows.findIndex((r) => r.id === resId);
+    if (i >= 0) toggleRes({stopPropagation() {}}, i);
+  }
+});
 refreshLoop();
 </script>
 </body>

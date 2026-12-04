@@ -48,9 +48,10 @@ CONF_FILE = CONF_DIR / "cookies.json"
 PRINT_LOCK = threading.Lock()
 
 CURRICULUM_FIELDS = {
-    "fields[lecture]": "id,title,asset_type,object_index,asset",
+    "fields[lecture]": "id,title,asset_type,object_index,asset,supplementary_assets",
     "fields[chapter]": "id,title,object_index",
     "fields[asset]": "asset_type,media_sources,media_license_token,course_is_drmed",
+    "fields[supplementary_asset]": "id,title,filename,asset_type,external_url",
     "page_size": "1000",
 }
 
