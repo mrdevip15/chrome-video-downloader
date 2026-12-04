@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import threading
 import time
 import traceback
@@ -33,6 +34,14 @@ import widevine_helper as wh  # noqa: E402
 CONF = Path.home() / ".udemy-cli" / "app.json"
 PORT = int(os.environ.get("UDEMY_APP_PORT", "8765"))
 LOCK = threading.RLock()
+
+FILE_KINDS = {
+    ".mp4": "video", ".m4v": "video", ".webm": "video",
+    ".srt": "subtitle", ".vtt": "subtitle",
+    ".zip": "archive", ".rar": "archive", ".7z": "archive", ".pdf": "doc",
+    ".html": "page", ".url": "page",
+}
+SKIP_SUFFIXES = {".json", ".part", ".tmp"}
 
 
 def find_mp4decrypt() -> str | None:
@@ -342,6 +351,52 @@ class App:
                            "articles": sum(1 for r in rows if r["kind"] == "article"),
                            "drm": sum(1 for r in rows if r["drm"])}}
 
+    def list_files(self, ext: str = "", q: str = "") -> list[dict]:
+        root = self.output
+        if not root.is_dir():
+            return []
+        out: list[dict] = []
+        try:
+            for p in root.rglob("*"):
+                if not p.is_file():
+                    continue
+                suffix = p.suffix.lower()
+                if suffix in SKIP_SUFFIXES or ".enc." in p.name or p.name.endswith(".dec.mp4"):
+                    continue
+                if ext and suffix.lstrip(".") != ext and FILE_KINDS.get(suffix) != ext:
+                    continue
+                if q and q not in p.name.lower():
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                out.append({"name": p.name, "rel": str(p.relative_to(root)), "path": str(p),
+                            "ext": suffix.lstrip("."), "kind": FILE_KINDS.get(suffix, "other"),
+                            "size": st.st_size, "mtime": st.st_mtime})
+        except OSError:
+            pass
+        out.sort(key=lambda f: f["mtime"], reverse=True)
+        return out[:5000]
+
+    def open_file(self, path: str) -> dict:
+        target = Path(path).resolve()
+        root = self.output.resolve()
+        if root not in target.parents and target != root:
+            return {"ok": False, "error": "path outside output folder"}
+        if not target.is_file():
+            return {"ok": False, "error": "file not found"}
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["explorer", f'/select,"{target}"'])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(target)])
+            else:
+                subprocess.Popen(["xdg-open", str(target.parent)])
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def browse(self, path: str) -> dict:
         cwd = Path(path).expanduser()
         if not cwd.is_dir():
@@ -410,6 +465,11 @@ class Handler(BaseHTTPRequestHandler):
             path = parse_qs(url.query).get("path", [""])[0]
             self._json(APP.browse(path or str(APP.output)))
             return
+        if url.path == "/api/files":
+            query = parse_qs(url.query)
+            self._json({"files": APP.list_files(
+                query.get("ext", [""])[0], query.get("q", [""])[0].lower())})
+            return
         self._json({"error": "not found"}, 404)
 
     def do_POST(self) -> None:
@@ -441,6 +501,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/download":
                 ids = [str(i) for i in data.get("ids", [])]
                 self._json(APP.start_download(ids, data.get("options") or {}))
+            elif path == "/api/open":
+                self._json(APP.open_file(data.get("path", "")))
             elif path == "/api/refresh":
                 APP.check_health(force=True)
                 APP._scan_artifacts(force=True)

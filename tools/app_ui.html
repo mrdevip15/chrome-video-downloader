@@ -74,6 +74,15 @@
   .modal footer{display:flex;justify-content:flex-end;gap:8px}
   .empty{padding:40px 16px;text-align:center;color:var(--muted)}
   .count{color:var(--muted)}
+  .b-video{background:#3b2a05;color:#fbbf24;border:1px solid #6b4a07}
+  .b-sub{background:#0b2a3a;color:#67e8f9;border:1px solid #155e75}
+  .b-zip{background:#0d301b;color:#86efac;border:1px solid #166534}
+  .b-doc{background:#2a1235;color:#e9d5ff;border:1px solid #6b21a8}
+  .fname{cursor:pointer}
+  .fname:hover{color:var(--accent)}
+  .chip{padding:4px 9px;border:1px solid var(--line);border-radius:99px;cursor:pointer;
+        background:#0d1319;color:var(--muted);font-size:11px}
+  .chip.on{border-color:var(--accent);color:var(--accent)}
   ::-webkit-scrollbar{width:10px;height:10px}
   ::-webkit-scrollbar-thumb{background:#1b2733;border-radius:99px}
   ::-webkit-scrollbar-track{background:transparent}
@@ -130,9 +139,23 @@
     <div class="toolbar">
       <input id="courseUrl" class="grow" type="text" placeholder="https://www.udemy.com/course/… or course id">
       <button class="primary" onclick="loadCourse()">Load course</button>
+      <button id="viewLectures" class="ghost" onclick="setView('lectures')">Lectures</button>
+      <button id="viewFiles" class="ghost" onclick="setView('files')">Files</button>
     </div>
 
-    <div class="listbar">
+    <div class="listbar" id="fileBar" style="display:none">
+      <span class="muted">Type:</span>
+      <button class="chip on" data-ext="" onclick="pickExt(this)">all</button>
+      <button class="chip" data-ext="mp4" onclick="pickExt(this)">mp4</button>
+      <button class="chip" data-ext="subtitle" onclick="pickExt(this)">srt / vtt</button>
+      <button class="chip" data-ext="archive" onclick="pickExt(this)">zip / pdf</button>
+      <button class="chip" data-ext="page" onclick="pickExt(this)">html / url</button>
+      <input id="fileSearch" class="grow" type="text" placeholder="find file…" oninput="loadFiles()" style="max-width:260px">
+      <span id="fileCount" class="count">0 files</span>
+      <button class="ghost" onclick="loadFiles()">Refresh</button>
+    </div>
+
+    <div class="listbar" id="listBar">
       <button class="ghost" onclick="selectAll(true)">Select all</button>
       <button class="ghost" onclick="selectAll(false)">Clear</button>
       <span class="muted">Include:</span>
@@ -154,6 +177,16 @@
           <th>Files</th>
         </tr></thead>
         <tbody id="rows"><tr><td colspan="6" class="empty">Load a course to begin</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="tablewrap" id="filesView" style="display:none">
+      <table>
+        <thead><tr>
+          <th>Name</th><th style="width:90px">Type</th>
+          <th style="width:100px">Size</th><th style="width:170px">Modified</th>
+        </tr></thead>
+        <tbody id="fileRows"><tr><td colspan="4" class="empty">No files yet</td></tr></tbody>
       </table>
     </div>
 
@@ -405,11 +438,72 @@ async function useFolder() {
   if (res.ok) { $("#outPath").textContent = res.output; closePicker(); }
 }
 
+let view = "lectures", fileExt = "", wasRunning = false;
+
+function setView(v) {
+  view = v;
+  $("#listBar").style.display = v === "lectures" ? "" : "none";
+  $("#filesView").style.display = v === "files" ? "" : "none";
+  $("#fileBar").style.display = v === "files" ? "" : "none";
+  document.querySelector("#rows").closest(".tablewrap").style.display = v === "lectures" ? "" : "none";
+  $("#viewLectures").className = v === "lectures" ? "primary" : "ghost";
+  $("#viewFiles").className = v === "files" ? "primary" : "ghost";
+  if (v === "files") loadFiles();
+}
+
+function pickExt(btn) {
+  fileExt = btn.dataset.ext || "";
+  document.querySelectorAll(".chip[data-ext]").forEach((b) => b.classList.toggle("on", b === btn));
+  loadFiles();
+}
+
+function fmtSize(n) {
+  const u = ["B", "KB", "MB", "GB"];
+  let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i ? 1 : 0) + " " + u[i];
+}
+
+const FILE_BADGE = {video: "b-video", subtitle: "b-sub", archive: "b-zip",
+                    doc: "b-doc", page: "b-page"};
+
+function renderFiles(files) {
+  const body = $("#fileRows");
+  $("#fileCount").textContent = `${files.length} file(s)`;
+  if (!files.length) {
+    body.innerHTML = `<tr><td colspan="4" class="empty">No matching files</td></tr>`;
+    return;
+  }
+  body.innerHTML = files.map((f) => {
+    const sub = f.rel.includes("\\") || f.rel.includes("/")
+      ? `<div class="muted mono" style="font-size:10px">${f.rel.replace(/\\/g,"/").replace(/\/[^/]+$/,"")}</div>` : "";
+    return `<tr>
+      <td class="fname" title="${f.path.replace(/"/g,"&quot;")}" onclick="openFile('${f.path.replace(/\\/g,"\\\\").replace(/'/g,"\\'")}')">
+        <span class="mono">${f.name}</span>${sub}</td>
+      <td><span class="badge ${FILE_BADGE[f.kind] || "b-plain"}">${f.ext || "file"}</span></td>
+      <td class="mono muted">${fmtSize(f.size)}</td>
+      <td class="mono muted">${new Date(f.mtime * 1000).toLocaleString()}</td>
+    </tr>`;
+  }).join("");
+}
+
+async function loadFiles() {
+  const q = $("#fileSearch").value.trim();
+  const res = await api(`/api/files?ext=${encodeURIComponent(fileExt)}&q=${encodeURIComponent(q)}`);
+  renderFiles(res.files || []);
+}
+
+async function openFile(path) {
+  await api("/api/open", {path});
+}
+
 async function refreshLoop() {
   try {
     const s = await api("/api/state");
     renderState(s);
-    if (rows.length) { await loadRows(); updateStatuses(); }
+    if (view === "lectures" && rows.length) { await loadRows(); updateStatuses(); }
+    if (view === "files" && wasRunning && !s.progress.running) await loadFiles();
+    wasRunning = s.progress.running;
   } catch (e) {}
   setTimeout(refreshLoop, 1500);
 }
@@ -417,6 +511,8 @@ async function refreshLoop() {
 ["fVideo", "fSrt", "fRes", "fPages", "fOnlyHave"].forEach((id) => {
   $("#" + id).addEventListener("change", () => { renderRows(); applyFilter(); });
 });
+setView("lectures");
+if (new URLSearchParams(location.search).get("view") === "files") setTimeout(() => setView("files"), 50);
 loadRows().then(() => { if (rows.length) { renderRows(); applyFilter(); } });
 refreshLoop();
 </script>
