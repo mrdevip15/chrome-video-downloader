@@ -140,7 +140,8 @@
       <label class="muted"><input type="checkbox" id="fSrt" checked> srt</label>
       <label class="muted"><input type="checkbox" id="fRes" checked> resources</label>
       <label class="muted"><input type="checkbox" id="fPages" checked> pages</label>
-      <input id="search" class="grow" type="text" placeholder="filter…" oninput="applyFilter()" style="max-width:240px">
+      <label class="muted"><input type="checkbox" id="fOnlyHave"> only with selected</label>
+      <input id="search" class="grow" type="text" placeholder="filter…" oninput="applyFilter()" style="max-width:220px">
       <span id="selection" class="count">0 selected</span>
       <button class="primary" id="dlBtn" onclick="download()" disabled>Download</button>
     </div>
@@ -150,8 +151,9 @@
         <thead><tr>
           <th style="width:36px"></th><th style="width:70px">#</th>
           <th>Title</th><th style="width:70px">Type</th><th style="width:70px">Status</th>
+          <th>Files</th>
         </tr></thead>
-        <tbody id="rows"><tr><td colspan="5" class="empty">Load a course to begin</td></tr></tbody>
+        <tbody id="rows"><tr><td colspan="6" class="empty">Load a course to begin</td></tr></tbody>
       </table>
     </div>
 
@@ -244,10 +246,32 @@ function statusCell(r) {
   return `<span class="muted">—</span>`;
 }
 
+function includeKinds() {
+  const out = [];
+  if ($("#fVideo").checked) out.push("video");
+  if ($("#fSrt").checked) out.push("srt");
+  if ($("#fRes").checked) out.push("resources");
+  if ($("#fPages").checked) out.push("pages");
+  return out;
+}
+
+function fileNames(r) {
+  const files = r.files || {};
+  const parts = [];
+  for (const k of includeKinds()) {
+    const names = files[k] || [];
+    if (!names.length) continue;
+    const short = names.slice(0, 2).map((n) => n.length > 20 ? n.slice(0, 18) + "…" : n).join(", ");
+    const more = names.length > 2 ? ` +${names.length - 2}` : "";
+    parts.push(`<span class="mono muted" title="${names.join("\n").replace(/"/g, "&quot;")}">${k}: ${short}${more}</span>`);
+  }
+  return parts.join(" · ") || `<span class="muted">—</span>`;
+}
+
 function renderRows() {
   const body = $("#rows");
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="5" class="empty">${loadedCourse ? "no items" : "Load a course to begin"}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="6" class="empty">${loadedCourse ? "no items" : "Load a course to begin"}</td></tr>`;
     return;
   }
   body.innerHTML = rows.map((r, i) => `
@@ -257,6 +281,7 @@ function renderRows() {
       <td class="t" title="${r.title.replace(/"/g, "&quot;")}">${r.title}</td>
       <td>${badge(r)}</td>
       <td class="st">${statusCell(r)}</td>
+      <td class="files">${fileNames(r)}</td>
     </tr>`).join("");
   $("#cVideos").textContent = rows.filter((r) => r.kind === "video").length;
   $("#cArticles").textContent = rows.filter((r) => r.kind === "article").length;
@@ -265,12 +290,15 @@ function renderRows() {
 }
 
 function updateStatuses() {
-  for (const r of rows) {
-    const tr = document.querySelector(`tr[data-i="${rows.indexOf(r)}"]`);
-    if (!tr) continue;
-    tr.querySelector("td.st").innerHTML = statusCell(r);
-    tr.querySelector("input[type=checkbox]").checked = selected.has(r.id);
-  }
+  rows.forEach((r, i) => {
+    const tr = document.querySelector(`tr[data-i="${i}"]`);
+    if (!tr || !tr.dataset.i) return;
+    const st = tr.querySelector("td.st"), fl = tr.querySelector("td.files"),
+          cb = tr.querySelector("input[type=checkbox]");
+    if (st) st.innerHTML = statusCell(r);
+    if (fl) fl.innerHTML = fileNames(r);
+    if (cb) cb.checked = selected.has(r.id);
+  });
 }
 
 function toggle(id, on) {
@@ -306,9 +334,14 @@ function pickCourse(id) {
 
 function applyFilter() {
   const q = $("#search").value.toLowerCase();
+  const onlyHave = $("#fOnlyHave").checked;
+  const kinds = includeKinds();
   document.querySelectorAll("#rows tr").forEach((tr) => {
-    const title = tr.dataset.title || "";
-    tr.style.display = !q || title.includes(q) ? "" : "none";
+    if (!tr.dataset.i) return;
+    const r = rows[+tr.dataset.i];
+    const match = !q || (tr.dataset.title || "").includes(q);
+    const has = !onlyHave || kinds.some((k) => (r.files && (r.files[k] || []).length));
+    tr.style.display = match && has ? "" : "none";
   });
 }
 
@@ -381,7 +414,10 @@ async function refreshLoop() {
   setTimeout(refreshLoop, 1500);
 }
 
-loadRows().then(() => { if (rows.length) renderRows(); });
+["fVideo", "fSrt", "fRes", "fPages", "fOnlyHave"].forEach((id) => {
+  $("#" + id).addEventListener("change", () => { renderRows(); applyFilter(); });
+});
+loadRows().then(() => { if (rows.length) { renderRows(); applyFilter(); } });
 refreshLoop();
 </script>
 </body>

@@ -68,6 +68,8 @@ class App:
         self.progress = {"running": False, "done": 0, "total": 0, "failed": 0, "current": ""}
         self.worker: threading.Thread | None = None
         self.last_check = 0.0
+        self.artifacts: dict[str, dict] = {}
+        self.artifacts_at = 0.0
         cli.log = self.log
         wh.log = self.log
 
@@ -216,6 +218,7 @@ class App:
                 self.course = {"id": cid, "title": course.get("title") or cid}
                 self.rows = rows
                 self.by_id = {r["id"]: r for r in rows}
+                self.artifacts, self.artifacts_at = {}, 0.0
                 self.progress = {"running": False, "done": 0, "total": 0, "failed": 0, "current": ""}
             drm = sum(1 for r in rows if r["drm"])
             self.log(f"loaded {len(rows)} items ({drm} DRM)")
@@ -242,7 +245,22 @@ class App:
         with LOCK:
             self.progress = {"running": True, "done": 0, "total": len(picked),
                              "failed": 0, "current": ""}
+        wanted = [k for k, on in (
+            ("video", opts.get("video", True)),
+            ("srt", opts.get("captions", True)),
+            ("resources", opts.get("resources", True)),
+            ("pages", opts.get("articles", True)),
+        ) if on]
         for index, row in enumerate(picked, start=1):
+            keys = [k for k in wanted
+                    if (k != "video" or row["kind"] == "video")
+                    and (k != "pages" or row["kind"] == "article")]
+            have = self.artifacts_for(row)
+            if keys and all(have.get(k) for k in keys):
+                with LOCK:
+                    row["status"] = "ok"
+                self.log(f"skip {row['title']}: already present")
+                continue
             with LOCK:
                 self.progress.update(current=row["title"], done=index - 1)
                 row["status"] = "…"
@@ -266,6 +284,7 @@ class App:
                     row["status"] = "fail"
                     self.progress["failed"] += 1
                 self.log(f"{row['title']}: {exc}")
+        self._scan_artifacts(force=True)
         with LOCK:
             self.progress.update(running=False, done=len(picked), current="")
         self.log(f"batch finished: {len(picked) - self.progress['failed']}/{len(picked)} ok → {target}")
@@ -285,9 +304,39 @@ class App:
                 "logs": list(self.logs)[-12:],
             }
 
-    def rows_payload(self) -> dict:
+    def artifacts_for(self, row: dict) -> dict:
+        stem = f'{int(row["label"].split(".")[-1]):02d} - {row["title"]}'
+        folder = self.output / cli.safe_name(self.course["title"], 70) / row["section"]
+        found = {"video": [], "srt": [], "resources": [], "pages": []}
+        try:
+            for p in folder.glob(f"{cli.safe_name(stem)}.*"):
+                if p.suffix == ".mp4":
+                    found["video"].append(p.name)
+                elif p.suffix in (".srt", ".vtt"):
+                    found["srt"].append(p.name)
+                elif p.suffix == ".html":
+                    found["pages"].append(p.name)
+            extra = folder / f"{cli.safe_name(stem)}.files"
+            if extra.is_dir():
+                found["resources"] = [p.name for p in extra.iterdir() if p.is_file()]
+        except OSError:
+            pass
+        return found
+
+    def _scan_artifacts(self, force: bool = False) -> None:
+        if not self.course or (not force and time.time() - self.artifacts_at < 10):
+            return
         with LOCK:
-            rows = [dict(r) for r in self.rows]
+            self.artifacts = {r["id"]: self.artifacts_for(r) for r in self.rows}
+            self.artifacts_at = time.time()
+
+    def rows_payload(self) -> dict:
+        self._scan_artifacts()
+        with LOCK:
+            rows = [dict(r, files=self.artifacts.get(r["id"],
+                                                     {"video": [], "srt": [],
+                                                      "resources": [], "pages": []}))
+                    for r in self.rows]
         return {"rows": rows,
                 "counts": {"videos": sum(1 for r in rows if r["kind"] == "video"),
                            "articles": sum(1 for r in rows if r["kind"] == "article"),
@@ -394,6 +443,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(APP.start_download(ids, data.get("options") or {}))
             elif path == "/api/refresh":
                 APP.check_health(force=True)
+                APP._scan_artifacts(force=True)
                 self._json({"ok": True})
             else:
                 self._json({"error": "not found"}, 404)
