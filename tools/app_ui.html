@@ -171,6 +171,7 @@
       <label class="muted"><input type="checkbox" id="fSrt" checked> srt</label>
       <label class="muted"><input type="checkbox" id="fRes" checked> resources</label>
       <label class="muted"><input type="checkbox" id="fPages" checked> pages</label>
+      <label class="muted"><input type="checkbox" id="fForce"> force</label>
       <input id="search" class="grow" type="text" placeholder="filter…" oninput="applyFilter()" style="max-width:220px">
       <span id="visibleCount" class="count"></span>
       <span id="selection" class="count">0 selected</span>
@@ -470,6 +471,7 @@ async function download() {
     captions: $("#fSrt").checked,
     resources: $("#fRes").checked,
     articles: $("#fPages").checked,
+    force: $("#fForce").checked,
   };
   const res = await api("/api/download", {ids: [...selected], options});
   if (!res.ok) $("#progressLabel").textContent = res.error;

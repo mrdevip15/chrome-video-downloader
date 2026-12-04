@@ -195,8 +195,13 @@ def best_hls(sources: list[dict]) -> str | None:
     return hls[0]["src"] if hls else None
 
 
-def pick_variant(master: str) -> str:
-    """Highest-bandwidth variant from a master playlist (relative URLs kept relative)."""
+def pick_variant(master: str, max_height: int = 1080) -> str:
+    """Best variant the L3 CDM can license.
+
+    Udemy's 1440p/2160p renditions often carry a different KID whose license requires
+    a higher CDM security level (403 'Device security level'). Capping at 1080p keeps
+    the video KID identical to the audio KID the token can actually license.
+    """
     lines = [ln.strip() for ln in master.splitlines() if ln.strip()]
     best_uri, best_bw = None, -1
     for i, line in enumerate(lines):
@@ -204,6 +209,10 @@ def pick_variant(master: str) -> str:
             continue
         m = re.search(r"BANDWIDTH=(\d+)", line)
         bw = int(m.group(1)) if m else 0
+        res = re.search(r"RESOLUTION=\d+x(\d+)", line)
+        height = int(res.group(1)) if res else 0
+        if height and height > max_height:
+            continue
         for nxt in lines[i + 1:]:
             if not nxt.startswith("#"):
                 if bw > best_bw:
@@ -451,7 +460,7 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
     stem = f'{job["index"]:02d} - {job["title"]}'
     target = folder / f"{stem}.mp4"
 
-    if target.exists() and target.stat().st_size > 1024:
+    if target.exists() and target.stat().st_size > 1024 and not opts.get("force"):
         return {"id": job["id"], "title": stem, "status": "exists"}
 
     asset = lecture.get("asset") or {}
@@ -502,9 +511,10 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
                 headers = {"Cookie": ck, "User-Agent": UA, "Referer": f"{ORIGIN}/"}
                 with urllib.request.urlopen(urllib.request.Request(src, headers=headers), timeout=60) as r:
                     master = r.read(200_000).decode("utf-8", "replace")
-                variants = [ln.strip() for ln in master.splitlines() if ln.strip() and not ln.startswith("#")]
-                if variants:
-                    media_url = urllib.parse.urljoin(src, variants[0])
+                # License the very rendition we download, not the first one in the master.
+                chosen = pick_variant(master)
+                if chosen:
+                    media_url = urllib.parse.urljoin(src, chosen)
                     with urllib.request.urlopen(urllib.request.Request(media_url, headers=headers), timeout=60) as r:
                         kid, pssh = pssh_from_manifest(r.read(200_000).decode("utf-8", "replace"))
             except Exception:
@@ -607,6 +617,7 @@ def main() -> int:
         if name == "download":
             p.add_argument("--no-captions", action="store_true", help="skip subtitle files")
             p.add_argument("--no-srt", action="store_true", help="keep VTT only (default: also write .srt)")
+            p.add_argument("--force", action="store_true", help="redownload even if files already exist")
             p.add_argument("--subs", default="en",
                            help="caption languages to save, comma separated (default: en; 'all' for every track)")
 
@@ -660,7 +671,7 @@ def main() -> int:
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futures = {
             pool.submit(download_lecture, job, ck, out_dir, args.seg_workers,
-                        not args.no_captions): job
+                        not args.no_captions, {"force": args.force}): job
             for job in jobs
         }
         for future in as_completed(futures):

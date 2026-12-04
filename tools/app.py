@@ -32,6 +32,8 @@ import udemy_cli as cli  # noqa: E402
 import widevine_helper as wh  # noqa: E402
 
 CONF = Path.home() / ".udemy-cli" / "app.json"
+PROGRESS = Path.home() / ".udemy-cli" / "progress.json"
+DEFAULT_OUTPUT = Path(r"D:\Courses")
 PORT = int(os.environ.get("UDEMY_APP_PORT", "8765"))
 LOCK = threading.RLock()
 
@@ -64,7 +66,7 @@ class App:
             pass
         self.cookies = Path(conf.get("cookies") or Path.home() / ".udemy-cli" / "cookies.json")
         self.base = conf.get("base") or "https://www.udemy.com"
-        self.output = Path(conf.get("output") or r"D:\Courses")
+        self.output = Path(conf.get("output") or str(DEFAULT_OUTPUT))
         self.cdm = Path(conf.get("cdm") or HERE.parent / "device.wvd")
         self.mp4decrypt = find_mp4decrypt()
         self.ck = ""
@@ -79,6 +81,10 @@ class App:
         self.last_check = 0.0
         self.artifacts: dict[str, dict] = {}
         self.artifacts_at = 0.0
+        try:
+            self.db: dict[str, dict] = json.loads(PROGRESS.read_text(encoding="utf-8"))
+        except Exception:
+            self.db = {}
         cli.log = self.log
         wh.log = self.log
 
@@ -271,7 +277,7 @@ class App:
                     if (k != "video" or row["kind"] == "video")
                     and (k != "pages" or row["kind"] == "article")]
             have = self.artifacts_for(row)
-            if keys and all(have.get(k) for k in keys):
+            if keys and all(have.get(k) for k in keys) and not opts.get("force"):
                 with LOCK:
                     row["status"] = "ok"
                 self.log(f"skip {row['title']}: already present")
