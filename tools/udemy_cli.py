@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import http.client
 import os
 import re
 import shutil
+import tempfile
 import subprocess
 import sys
 import threading
@@ -50,7 +52,7 @@ PRINT_LOCK = threading.Lock()
 CURRICULUM_FIELDS = {
     "fields[lecture]": "id,title,asset_type,object_index,asset,supplementary_assets",
     "fields[chapter]": "id,title,object_index",
-    "fields[asset]": "asset_type,media_sources,media_license_token,course_is_drmed",
+    "fields[asset]": "asset_type,media_sources,media_license_token,course_is_drmed,captions",
     "fields[supplementary_asset]": "id,title,filename,asset_type,external_url",
     "page_size": "1000",
 }
@@ -139,9 +141,14 @@ def lecture_url_from_arg(arg: str) -> str:
 
 # ---------------------------------------------------------------- curriculum
 
-def fetch_curriculum(course_id: str, ck: str) -> list[dict]:
+def fetch_curriculum(course_id: str, ck: str, *, compact: bool = False) -> list[dict]:
     items: list[dict] = []
-    q = urllib.parse.urlencode(CURRICULUM_FIELDS)
+    fields = dict(CURRICULUM_FIELDS)
+    if compact:
+        # Desktop downloads resolve signed media sources per lecture as needed.
+        fields["fields[asset]"] = "asset_type,course_is_drmed,captions"
+        fields["page_size"] = "100"
+    q = urllib.parse.urlencode(fields)
     referer = f"{ORIGIN}/course/{course_id}/"
     # Udemy Business tenants do not serve the cached- variant; the plain endpoint works everywhere.
     url = f"/courses/{course_id}/subscriber-curriculum-items/"
@@ -195,13 +202,17 @@ def best_hls(sources: list[dict]) -> str | None:
     return hls[0]["src"] if hls else None
 
 
-def pick_variant(master: str, max_height: int = 1080) -> str:
-    """Best variant the L3 CDM can license.
+MAX_HEIGHT = 1080
 
-    Udemy's 1440p/2160p renditions often carry a different KID whose license requires
-    a higher CDM security level (403 'Device security level'). Capping at 1080p keeps
-    the video KID identical to the audio KID the token can actually license.
+
+def pick_variant(master: str, max_height: int | None = None) -> str:
+    """Highest variant up to MAX_HEIGHT.
+
+    Udemy's 1440p/2160p renditions carry a different KID whose license needs a higher
+    CDM security level. The default L3 CDM stays at 1080p; only pass --max-height 2160
+    with a valid, non-revoked L1 CDM or the license comes back 403.
     """
+    max_height = MAX_HEIGHT if max_height is None else max_height
     lines = [ln.strip() for ln in master.splitlines() if ln.strip()]
     best_uri, best_bw = None, -1
     for i, line in enumerate(lines):
@@ -221,7 +232,34 @@ def pick_variant(master: str, max_height: int = 1080) -> str:
     return best_uri or (lines[-1] if lines else "")
 
 
-def fetch_playlist(url: str, work_dir: Path, ck: str, workers: int) -> Path:
+def retryable_error(error: Exception) -> bool:
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (408, 425, 429, 500, 502, 503, 504)
+    if isinstance(error, urllib.error.URLError):
+        return not isinstance(error.reason, ValueError)
+    return isinstance(error, (TimeoutError, ConnectionError, http.client.HTTPException, subprocess.TimeoutExpired))
+
+
+def transfer(req: urllib.request.Request, target: Path, progress=None) -> None:
+    temp = target.with_name(target.name + ".part")
+    try:
+        with urllib.request.urlopen(req, timeout=35) as response, temp.open("wb") as out:
+            expected = response.headers.get("Content-Length")
+            received = 0
+            while chunk := response.read1(128 * 1024):
+                out.write(chunk)
+                received += len(chunk)
+                if progress:
+                    progress()
+            if expected and received != int(expected):
+                raise http.client.IncompleteRead(b"", int(expected) - received)
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def fetch_playlist(url: str, work_dir: Path, ck: str, workers: int, progress=None,
+                   strict: bool = False) -> Path:
     """Download every segment in parallel and return a local, self-contained playlist.
 
     ffmpeg cannot parallelise HLS segment fetches, so we grab them here and hand it a
@@ -232,8 +270,11 @@ def fetch_playlist(url: str, work_dir: Path, ck: str, workers: int) -> Path:
 
     def get_text(target: str) -> str:
         req = urllib.request.Request(target, headers=headers)
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return r.read().decode("utf-8", "replace")
+        with urllib.request.urlopen(req, timeout=35) as r:
+            text = r.read().decode("utf-8", "replace")
+        if progress:
+            progress()
+        return text
 
     text = get_text(url)
     if "#EXT-X-STREAM-INF" in text:
@@ -277,28 +318,28 @@ def fetch_playlist(url: str, work_dir: Path, ck: str, workers: int) -> Path:
             stripped = queue(join(url, stripped))
         out_lines.append(stripped)
 
-    def grab(item: tuple[str, Path]) -> tuple[Path, str | None]:
+    def grab(item: tuple[str, Path]) -> None:
         remote, local = item
-        try:
-            if remote.startswith(("http://", "https://")):
-                req = urllib.request.Request(remote, headers=headers)
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    local.write_bytes(r.read())
-            elif remote.startswith("file://"):
-                shutil.copyfile(urllib.request.url2pathname(urllib.parse.urlparse(remote).path), local)
-            else:
-                shutil.copyfile(remote, local)
-            return local, None
-        except Exception as exc:
-            return local, str(exc)
+        if remote.startswith(("http://", "https://")):
+            transfer(urllib.request.Request(remote, headers=headers), local, progress)
+        elif remote.startswith("file://"):
+            shutil.copyfile(urllib.request.url2pathname(urllib.parse.urlparse(remote).path), local)
+        else:
+            shutil.copyfile(remote, local)
+        if progress:
+            progress()
 
-    errors = []
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        for local, err in pool.map(grab, pending):
-            if err:
-                errors.append(f"{local.name}: {err}")
-    if errors:
-        raise RuntimeError(f"{len(errors)} segment(s) failed, first: {errors[0]}")
+        futures = [pool.submit(grab, item) for item in pending]
+        try:
+            for future in as_completed(futures):
+                future.result()
+        except Exception as exc:
+            for future in futures:
+                future.cancel()
+            if strict:
+                raise
+            raise RuntimeError(f"segment download failed: {exc}") from exc
 
     playlist = work_dir / "local.m3u8"
     playlist.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
@@ -363,86 +404,161 @@ def caption_lang(cap: dict) -> str:
     return "und"
 
 
+def selected_captions(asset: dict, langs: set[str] | None = None) -> dict[str, str]:
+    langs = SUB_LANGS if langs is None else langs
+    selected = {}
+    for cap in asset.get("captions") or []:
+        lang, url = caption_lang(cap), cap.get("url")
+        if url and (not langs or lang in langs):
+            selected.setdefault(lang, url)
+    return selected
+
+
+def file_ready(path: Path, minimum: int = 1) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size >= minimum
+    except OSError:
+        return False
+
+
+def artifact_index(folder: Path, stem: str) -> dict:
+    try:
+        data = json.loads((folder / f".{stem}.artifacts.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def resource_name(asset: dict) -> str:
+    if asset.get("external_url") or (asset.get("asset_type") or "").lower() == "externallink":
+        return safe_name(asset.get("title") or "link", 100) + ".url"
+    return safe_name(asset.get("filename") or asset.get("title") or "attachment", 120)
+
+
 def save_extras(asset: dict, folder: Path, stem: str, ck: str, langs: set[str] | None = None,
                 lecture: dict | None = None, course_id: str | None = None,
-                captions: bool = True, resources: bool = True, pages: bool = True) -> list[str]:
-    """Save subtitles and supplementary material next to the media file."""
-    langs = SUB_LANGS if langs is None else langs
-    saved: list[str] = []
-    seen: set[str] = set()
-    for cap in ((asset.get("captions") or []) if captions else []):
-        lang, url = caption_lang(cap), cap.get("url")
-        if (langs and lang not in langs) or not url or lang in seen:
-            continue
-        try:
-            req = urllib.request.Request(url, headers={"Cookie": ck, "User-Agent": UA,
-                                                       "Referer": f"{ORIGIN}/"})
+                captions: bool = True, resources: bool = True, pages: bool = True,
+                force: bool = False, progress=None, strict: bool = False) -> list[str]:
+    """Save only missing files and keep the expected artifact names for Resume."""
+    saved = []
+    index = artifact_index(folder, stem)
+    headers = {"Cookie": ck, "User-Agent": UA, "Referer": f"{ORIGIN}/"}
+    if captions:
+        tracks = selected_captions(asset, langs)
+        index["captions"] = list(tracks)
+        for lang, url in tracks.items():
             vtt = folder / f"{stem}.{lang}.vtt"
-            with urllib.request.urlopen(req, timeout=60) as r:
-                vtt.write_bytes(r.read())
-            seen.add(lang)
-            saved.append(vtt.name)
-            if WRITE_SRT:
-                srt = vtt.with_suffix(".srt")
-                exe = shutil.which("ffmpeg")
-                if exe:
-                    try:
-                        subprocess.run([exe, "-y", "-loglevel", "error", "-i", str(vtt), str(srt)],
-                                       capture_output=True, timeout=90)
-                        if srt.is_file() and srt.stat().st_size:
-                            saved.append(srt.name)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
-    if pages and (asset.get("asset_type") or "").lower() != "video" and asset.get("body"):
-        page = folder / f"{stem}.html"
-        title = safe_name(asset.get("title") or stem)
-        page.write_text(
-            f"<!doctype html>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n"
-            f"<article>\n{asset['body']}\n</article>\n", encoding="utf-8")
-        saved.append(page.name)
-
-    # Supplementary resources (the "Resources" dropdown in the Udemy UI).
-    resources = ((lecture or {}).get("supplementary_assets") or []) if resources else []
-    for sup in resources:
-        aid = sup.get("id")
-        if not aid or not course_id:
-            continue
-        lid = (lecture or {}).get("id")
-        q = "fields[asset]=download_urls,external_url,filename,title,asset_type"
-        try:
-            detail = api_get(
-                f"/users/me/subscribed-courses/{course_id}/lectures/{lid}/"
-                f"supplementary-assets/{aid}/?{q}", ck)
-        except Exception:
-            continue
-        res = detail.get("asset") or detail
-        files_dir = folder / f"{stem}.files"
-        got = False
-        for entries in (res.get("download_urls") or {}).values():
-            for entry in entries or []:
-                url = entry.get("file") or entry.get("url")
-                if not url:
+            srt = vtt.with_suffix(".srt")
+            if not force and file_ready(srt if WRITE_SRT else vtt):
+                continue
+            try:
+                if force or not file_ready(vtt):
+                    transfer(urllib.request.Request(url, headers=headers), vtt, progress)
+                saved.append(vtt.name)
+                if not WRITE_SRT:
                     continue
-                name = safe_name(res.get("filename") or res.get("title") or "attachment", 120)
-                try:
-                    req = urllib.request.Request(url, headers={"User-Agent": UA})
-                    with urllib.request.urlopen(req, timeout=180) as r:
-                        files_dir.mkdir(parents=True, exist_ok=True)
-                        (files_dir / name).write_bytes(r.read())
+                exe = shutil.which("ffmpeg")
+                if not exe and strict:
+                    raise FileNotFoundError("FFmpeg is required to convert subtitles to SRT")
+                if exe:
+                    temp_srt = srt.with_suffix(".part.srt")
+                    try:
+                        subprocess.run([exe, "-y", "-loglevel", "error", "-i", str(vtt), str(temp_srt)],
+                                       capture_output=True, timeout=90, check=True)
+                        if file_ready(temp_srt):
+                            temp_srt.replace(srt)
+                            saved.append(srt.name)
+                    finally:
+                        temp_srt.unlink(missing_ok=True)
+            except (OSError, http.client.HTTPException, subprocess.SubprocessError):
+                if strict:
+                    raise
+
+    if pages and (asset.get("asset_type") or "").lower() != "video":
+        index["page"] = bool(asset.get("body"))
+        page = folder / f"{stem}.html"
+        if index["page"] and (force or not file_ready(page)):
+            title = safe_name(asset.get("title") or stem)
+            page.write_text(
+                f"<!doctype html>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n"
+                f"<article>\n{asset['body']}\n</article>\n", encoding="utf-8")
+            saved.append(page.name)
+
+    if resources:
+        materials = (lecture or {}).get("supplementary_assets") or []
+        indexed = index.setdefault("resources", {})
+        files_dir = folder / f"{stem}.files"
+        hints = [resource_name(item) for item in materials]
+        for sup, hint in zip(materials, hints):
+            aid = str(sup.get("id") or "")
+            if not aid or not course_id:
+                continue
+            previous = indexed.get(aid)
+            if not force and (previous == "" or (previous and file_ready(files_dir / previous))):
+                continue
+            try:
+                lid = (lecture or {}).get("id")
+                fields = "fields[asset]=download_urls,external_url,filename,title,asset_type"
+                detail = api_get(f"/users/me/subscribed-courses/{course_id}/lectures/{lid}/"
+                                 f"supplementary-assets/{aid}/?{fields}", ck, retries=0 if strict else 4)
+                if progress:
+                    progress()
+                res = detail.get("asset") or detail
+                name = resource_name(res)
+                if hints.count(hint) > 1 or any(key != aid and val == name for key, val in indexed.items()):
+                    name = f"{safe_name(aid, 24)} - {name}"
+                urls = [entry.get("file") or entry.get("url")
+                        for entries in (res.get("download_urls") or {}).values()
+                        for entry in (entries or [])]
+                url = next((url for url in urls if url), None)
+                external = res.get("external_url")
+                if not url and not external:
+                    indexed[aid] = ""
+                    continue
+                files_dir.mkdir(parents=True, exist_ok=True)
+                dest = files_dir / name
+                if force or not file_ready(dest):
+                    if url:
+                        transfer(urllib.request.Request(url, headers={"User-Agent": UA}), dest, progress)
+                    elif urllib.parse.urlsplit(external).scheme in ("http", "https"):
+                        dest.write_text(f"[InternetShortcut]\nURL={external}\n", encoding="utf-8")
+                    else:
+                        indexed[aid] = ""
+                        continue
                     saved.append(f"{stem}.files/{name}")
-                    got = True
-                except Exception:
-                    pass
-        external = res.get("external_url")
-        if external and not got:
-            files_dir.mkdir(parents=True, exist_ok=True)
-            name = safe_name(res.get("title") or "link", 100) + ".url"
-            (files_dir / name).write_text(f"[InternetShortcut]\nURL={external}\n", encoding="utf-8")
-            saved.append(f"{stem}.files/{name}")
+                indexed[aid] = name
+            except (OSError, http.client.HTTPException):
+                if strict:
+                    raise
+    target = folder / f".{stem}.artifacts.json"
+    temp = target.with_suffix(".part")
+    temp.write_text(json.dumps(index), encoding="utf-8")
+    temp.replace(target)
     return saved
+
+
+def mux_with_progress(cmd: list[str], target: Path, progress, idle_timeout: int = 35):
+    if not progress:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+    started = last_write = time.monotonic()
+    last_size = 0
+    with tempfile.TemporaryFile() as errors:
+        with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errors) as proc:
+            try:
+                while proc.poll() is None:
+                    time.sleep(0.25)
+                    size = target.stat().st_size if target.exists() else 0
+                    now = time.monotonic()
+                    if size > last_size:
+                        last_size, last_write = size, now
+                        progress()
+                    if now - last_write >= idle_timeout or now - started >= 7200:
+                        raise subprocess.TimeoutExpired(cmd[0], idle_timeout)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        errors.seek(0)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stderr=errors.read().decode(errors="replace"))
 
 
 def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
@@ -452,7 +568,11 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
     want_captions = keep_captions and opts.get("captions", True)
     want_resources = opts.get("resources", True)
     want_pages = opts.get("articles", True)
-    extra_opts = {"captions": want_captions, "resources": want_resources, "pages": want_pages}
+    force = opts.get("force", False)
+    progress = opts.get("on_progress")
+    strict = opts.get("strict", False)
+    extra_opts = {"captions": want_captions, "resources": want_resources, "pages": want_pages,
+                  "force": force, "progress": progress, "strict": strict}
 
     lecture = job["raw"]
     folder = out_dir / job["section"]
@@ -460,7 +580,8 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
     stem = f'{job["index"]:02d} - {job["title"]}'
     target = folder / f"{stem}.mp4"
 
-    if target.exists() and target.stat().st_size > 1024 and not opts.get("force"):
+    has_video = not force and file_ready(target, 1025)
+    if has_video and not (want_captions or want_resources):
         return {"id": job["id"], "title": stem, "status": "exists"}
 
     asset = lecture.get("asset") or {}
@@ -473,9 +594,13 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
                 f'/users/me/subscribed-courses/{job["course_id"]}/lectures/{job["id"]}/'
                 f'?fields[lecture]=id,title,asset,supplementary_assets&'
                 f'fields[asset]=asset_type,body,description,'
-                f'captions,media_sources,media_license_token,course_is_drmed', ck)
+                f'captions,media_sources,media_license_token,course_is_drmed', ck, retries=0 if strict else 4)
+            if progress:
+                progress()
             asset = detail.get("asset") or asset
         except Exception as exc:
+            if strict:
+                raise
             if not asset:
                 return {"id": job["id"], "title": stem, "status": "error", "detail": str(exc)}
     extras = dict(lecture)
@@ -483,21 +608,21 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
         extras.update(detail)
 
     kind = (asset.get("asset_type") or "").lower()
-    if kind != "video" and not want_pages:
+    if kind != "video" and not (want_pages or want_resources or want_captions):
         return {"id": job["id"], "title": stem, "status": "skipped"}
 
-    if kind == "video" and not want_video:
+    if kind == "video" and (has_video or not want_video):
         saved = save_extras(asset, folder, stem, ck, lecture=extras,
                             course_id=job["course_id"], **extra_opts)
         return {"id": job["id"], "title": stem,
-                "status": "extras" if saved else "skipped", "files": saved}
+                "status": "extras" if saved else "exists" if has_video else "skipped", "files": saved}
 
     if kind != "video":
         if not asset:
             return {"id": job["id"], "title": stem, "status": "no-source"}
         saved = save_extras(asset, folder, stem, ck, lecture=extras,
                             course_id=job["course_id"], **extra_opts)
-        return {"id": job["id"], "title": stem, "status": "page" if saved else "no-source",
+        return {"id": job["id"], "title": stem, "status": "page" if saved else "exists" if file_ready(folder / f"{stem}.html") else "skipped",
                 "files": saved}
 
     if asset.get("course_is_drmed"):
@@ -558,8 +683,11 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
     tmp = folder / f".{stem}.part.mp4"
     segments = folder / f".{stem}.segments"
     try:
-        local_playlist = fetch_playlist(src, segments, ck, seg_workers)
+        local_playlist = fetch_playlist(src, segments, ck, seg_workers, progress=progress, strict=strict)
     except Exception as exc:
+        shutil.rmtree(segments, ignore_errors=True)
+        if strict:
+            raise
         return {"id": job["id"], "title": stem, "status": "failed", "detail": f"segments: {exc}"}
 
     cmd = [
@@ -569,15 +697,23 @@ def download_lecture(job: dict, ck: str, out_dir: Path, seg_workers: int,
         "-c", "copy", "-bsf:a", "aac_adtstoasc",
         str(tmp),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+    if progress:
+        progress("Muxing video")
+    try:
+        proc = mux_with_progress(cmd, tmp, progress)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    finally:
+        shutil.rmtree(segments, ignore_errors=True)
     if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 1024:
         tmp.unlink(missing_ok=True)
-        shutil.rmtree(segments, ignore_errors=True)
         return {"id": job["id"], "title": stem, "status": "failed",
                 "detail": (proc.stderr or "").strip().splitlines()[-1:] or ""}
 
     tmp.replace(target)
-    shutil.rmtree(segments, ignore_errors=True)
+    if progress:
+        progress("Saving course files")
 
     saved = save_extras(asset, folder, stem, ck, lecture=extras,
                         course_id=job["course_id"], **extra_opts)
@@ -615,6 +751,10 @@ def main() -> int:
         p.add_argument("--cookies", default=None,
                        help="cookie-export JSON to use instead of the saved ~/.udemy-cli/cookies.json")
         if name == "download":
+            p.add_argument("--lectures", default=None,
+                           help="comma-separated lecture ids to download (default: all)")
+            p.add_argument("--max-height", type=int, default=1080,
+                           help="cap rendition height (default 1080; 2160 only with a valid L1 CDM)")
             p.add_argument("--no-captions", action="store_true", help="skip subtitle files")
             p.add_argument("--no-srt", action="store_true", help="keep VTT only (default: also write .srt)")
             p.add_argument("--force", action="store_true", help="redownload even if files already exist")
@@ -626,8 +766,10 @@ def main() -> int:
     if args.cmd == "login":
         return save_cookies(args.browser, args.cookies)
 
-    global ORIGIN, API, SUB_LANGS, WRITE_SRT
+    global ORIGIN, API, SUB_LANGS, WRITE_SRT, MAX_HEIGHT
     WRITE_SRT = not getattr(args, "no_srt", False)
+    if getattr(args, "max_height", None):
+        MAX_HEIGHT = args.max_height
     if getattr(args, "base", None):
         ORIGIN = args.base.rstrip("/")
         API = f"{ORIGIN}/api-2.0"
@@ -653,6 +795,9 @@ def main() -> int:
     jobs = jobs_all if getattr(args, "include_non_video", False) else [
         j for j in jobs_all if (j.get("asset_type") or "").lower() == "video"
     ]
+    if getattr(args, "lectures", None):
+        wanted = {x.strip() for x in args.lectures.split(",") if x.strip()}
+        jobs = [j for j in jobs if str(j.get("id")) in wanted]
     skipped = len(jobs_all) - len(jobs)
     log(f"curriculum: {len({j['section'] for j in jobs_all})} sections, {len(jobs)} videos"
         + (f" ({skipped} non-video skipped)" if skipped else ""))

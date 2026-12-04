@@ -1,623 +1,140 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy"
-      content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'">
-<title>Udemy Downloader</title>
-<style>
-  :root{
-    --bg:#0b0f14; --panel:#10161d; --panel2:#0d1319; --line:#1d2733;
-    --text:#dbe6ef; --muted:#7d8b9a; --accent:#22d3ee;
-    --green:#22c55e; --red:#ef4444; --amber:#f59e0b; --blue:#60a5fa;
-  }
-  *{box-sizing:border-box}
-  html,body{height:100%}
-  body{margin:0;background:var(--bg);color:var(--text);
-       font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
-  .app{display:grid;grid-template-columns:290px 1fr;height:100vh;overflow:hidden}
-  aside{border-right:1px solid var(--line);background:var(--panel2);padding:14px;overflow:auto}
-  main{display:flex;flex-direction:column;min-width:0;overflow:hidden}
-  h1{font-size:13px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);
-     margin:0 0 14px;font-weight:600}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 12px;margin-bottom:10px}
-  .card .k{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px}
-  .row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 0}
-  .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
-  .muted{color:var(--muted)}
-  .pill{font-size:10.5px;font-weight:700;letter-spacing:.06em;padding:2px 7px;border-radius:99px;
-        border:1px solid transparent;white-space:nowrap}
-  .p-run{color:#052e16;background:var(--green)}
-  .p-stop{color:#fff;background:var(--red)}
-  .p-unk{color:#3b2503;background:var(--amber)}
-  .p-idle{color:#0b0f14;background:#4b5563}
-  .toolbar{display:flex;gap:8px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line)}
-  input[type=text]{background:#0a0f14;border:1px solid var(--line);color:var(--text);
-                   border-radius:8px;padding:7px 10px;font:inherit;min-width:0}
-  input[type=text]:focus{outline:none;border-color:var(--accent)}
-  button{background:#16222d;border:1px solid #24333f;color:var(--text);border-radius:8px;
-         padding:7px 12px;font:inherit;cursor:pointer}
-  button:hover{border-color:var(--accent)}
-  button.primary{background:var(--accent);color:#04222a;border-color:var(--accent);font-weight:700}
-  button.ghost{background:transparent}
-  button:disabled{opacity:.45;cursor:not-allowed}
-  .grow{flex:1;min-width:0}
-  .listbar{display:flex;gap:8px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);
-           color:var(--muted);font-size:12px}
-  .tablewrap{flex:1;overflow:auto}
-  table{width:100%;border-collapse:collapse}
-  thead th{position:sticky;top:0;background:#0c1218;z-index:2;text-align:left;
-           font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);
-           padding:8px 12px;border-bottom:1px solid var(--line);font-weight:600}
-  tbody td{padding:7px 12px;border-bottom:1px solid #131b23;vertical-align:middle}
-  tbody tr:hover{background:#0f1720}
-  td.t{max-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .badge{font-size:10px;font-weight:700;letter-spacing:.05em;padding:2px 6px;border-radius:5px}
-  .b-drm{background:#3b2a05;color:#fbbf24;border:1px solid #6b4a07}
-  .b-page{background:#0b2a3a;color:#67e8f9;border:1px solid #155e75}
-  .b-plain{background:#151c24;color:#64748b;border:1px solid #1f2a35}
-  .s-ok{color:var(--green)} .s-fail{color:var(--red)} .s-work{color:var(--accent)}
-  footer{border-top:1px solid var(--line);padding:10px 14px;background:var(--panel2)}
-  .bar{height:6px;background:#0a0f14;border:1px solid var(--line);border-radius:99px;overflow:hidden}
-  .bar>div{height:100%;width:0;background:linear-gradient(90deg,#0891b2,#22d3ee);transition:width .3s}
-  pre.logs{margin:8px 0 0;height:92px;overflow:auto;color:#8fa3b5;font-size:11.5px;
-           font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap}
-  .overlay{position:fixed;inset:0;background:#000a;display:none;align-items:center;justify-content:center;z-index:50}
-  .overlay.on{display:flex}
-  .modal{background:var(--panel);border:1px solid var(--line);border-radius:12px;
-         width:min(720px,92vw);max-height:80vh;display:flex;flex-direction:column;overflow:hidden}
-  .modal header{padding:12px 14px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center}
-  .modal .dirs{overflow:auto;flex:1;padding:6px}
-  .dir{padding:7px 10px;border-radius:7px;cursor:pointer;display:flex;gap:8px;align-items:center}
-  .dir:hover{background:#152029}
-  .modal footer{display:flex;justify-content:flex-end;gap:8px}
-  .empty{padding:40px 16px;text-align:center;color:var(--muted)}
-  .count{color:var(--muted)}
-  .b-video{background:#3b2a05;color:#fbbf24;border:1px solid #6b4a07}
-  .b-sub{background:#0b2a3a;color:#67e8f9;border:1px solid #155e75}
-  .b-zip{background:#0d301b;color:#86efac;border:1px solid #166534}
-  .b-doc{background:#2a1235;color:#e9d5ff;border:1px solid #6b21a8}
-  .fname{cursor:pointer}
-  .fname:hover{color:var(--accent)}
-  .chip{padding:4px 9px;border:1px solid var(--line);border-radius:99px;cursor:pointer;
-        background:#0d1319;color:var(--muted);font-size:11px}
-  .chip.on{border-color:var(--accent);color:var(--accent)}
-  td.files{position:relative}
-  .resbtn{font-size:10px;padding:3px 7px;border:1px solid #6d28d9;border-radius:99px;
-          color:#c4b5fd;background:#2e1065;cursor:pointer}
-  .resmenu{position:absolute;top:26px;left:6px;z-index:30;min-width:270px;
-           background:#111820;border:1px solid #334155;border-radius:9px;padding:6px;
-           box-shadow:0 10px 30px #0009}
-  .resitem{padding:5px 8px;border-radius:6px;font-size:11px;display:flex;gap:7px;align-items:center}
-  .resitem:hover{background:#16222d}
-  ::-webkit-scrollbar{width:10px;height:10px}
-  ::-webkit-scrollbar-thumb{background:#1b2733;border-radius:99px}
-  ::-webkit-scrollbar-track{background:transparent}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <link rel="icon" href="/app-icon.png">
+  <link rel="stylesheet" href="/app_ui.css">
+  <script defer src="/app_ui.js"></script>
+  <title>Udemy Downloader</title>
 </head>
 <body>
+<a class="skip-link" href="#workspace">Skip to workspace</a>
 <div class="app">
-  <aside>
-    <h1>Udemy // Downloader</h1>
-
-    <div class="card">
-      <div class="k">Session</div>
-      <div class="row"><span id="user" class="mono">not loaded</span><span id="sessPill" class="pill p-stop">OFF</span></div>
-      <div class="mono muted" id="base" style="margin-top:4px;word-break:break-all">-</div>
-      <div class="row" style="margin-top:8px">
-        <input id="cookiePath" class="mono grow" type="text" placeholder="cookies.json path">
-        <button onclick="setSession()">Load</button>
+  <aside class="sidebar" aria-label="Downloader settings">
+    <div class="brand"><img src="/app-icon.png" alt="" width="32" height="32"><span>Udemy Downloader</span></div>
+    <section class="settings">
+      <h2>Session</h2>
+      <div class="row"><span id="user">Not signed in</span><span id="sessPill" class="pill p-stop">Offline</span></div>
+      <div id="base" class="meta">—</div>
+      <div class="input-row">
+        <input id="cookiePath" type="text" aria-label="Cookie file path" placeholder="cookies.json path">
+        <button id="sessionBtn">Load</button>
       </div>
-    </div>
-
-    <div class="card">
-      <div class="k">Services</div>
-      <div id="checks"></div>
-    </div>
-
-    <div class="card">
-      <div class="k">My learning</div>
-      <select id="myCourses" onchange="pickCourse(this.value)"
-              style="width:100%;background:#0a0f14;border:1px solid var(--line);color:var(--text);
-                     border-radius:8px;padding:7px;font:inherit">
-        <option value="">— no courses —</option>
-      </select>
-      <button style="margin-top:8px;width:100%" onclick="loadMyCourses()">Refresh my learning</button>
-    </div>
-
-    <div class="card">
-      <div class="k">Course</div>
-      <div id="courseName" class="mono muted">none</div>
-      <div class="row" style="margin-top:6px">
-        <span class="muted">videos</span><span id="cVideos" class="mono">0</span>
-      </div>
-      <div class="row"><span class="muted">articles</span><span id="cArticles" class="mono">0</span></div>
-      <div class="row"><span class="muted">drm</span><span id="cDrm" class="mono">0</span></div>
-    </div>
-
-    <div class="card">
-      <div class="k">Output</div>
-      <div id="outPath" class="mono" style="word-break:break-all">D:\Courses</div>
-      <button style="margin-top:8px;width:100%" onclick="openPicker()">Choose folder</button>
-    </div>
+    </section>
+    <section class="settings">
+      <h2><label for="myCourses">My learning</label></h2>
+      <select id="myCourses"><option value="">Choose a course</option></select>
+      <button class="quiet" id="myCoursesBtn">Refresh courses</button>
+    </section>
+    <section class="settings">
+      <h2>Output folder</h2>
+      <p id="outPath" class="meta">—</p>
+      <button id="pickerBtn">Choose folder</button>
+    </section>
+    <section class="settings">
+      <h2>Download settings</h2>
+      <label class="check"><input id="autoRetry" type="checkbox" checked> Auto-retry</label>
+      <p class="meta">Retry connection errors and stalled transfers up to twice.</p>
+    </section>
+    <details class="settings services" open>
+      <summary>Service status</summary>
+      <dl id="checks"></dl>
+    </details>
   </aside>
 
-  <main>
-    <div class="toolbar">
-      <input id="courseUrl" class="grow" type="text" placeholder="https://www.udemy.com/course/… or course id">
-      <button class="primary" onclick="loadCourse()">Load course</button>
-      <button id="viewLectures" class="ghost" onclick="setView('lectures')">Lectures</button>
-      <button id="viewFiles" class="ghost" onclick="setView('files')">Files</button>
-    </div>
-
-    <div class="listbar" id="fileBar" style="display:none">
-      <span class="muted">Type:</span>
-      <button class="chip on" data-ext="" onclick="pickExt(this)">all</button>
-      <button class="chip" data-ext="mp4" onclick="pickExt(this)">mp4</button>
-      <button class="chip" data-ext="subtitle" onclick="pickExt(this)">srt / vtt</button>
-      <button class="chip" data-ext="archive" onclick="pickExt(this)">zip / pdf</button>
-      <button class="chip" data-ext="page" onclick="pickExt(this)">html / url</button>
-      <input id="fileSearch" class="grow" type="text" placeholder="find file…" oninput="loadFiles()" style="max-width:260px">
-      <span id="fileCount" class="count">0 files</span>
-      <button class="ghost" onclick="loadFiles()">Refresh</button>
-    </div>
-
-    <div class="listbar" id="listBar">
-      <button class="ghost" onclick="selectAll(true)">Select all</button>
-      <button class="ghost" onclick="selectAll(false)">Clear</button>
-      <span class="muted">Include:</span>
-      <label class="muted"><input type="checkbox" id="fVideo" checked> video</label>
-      <label class="muted"><input type="checkbox" id="fSrt" checked> srt</label>
-      <label class="muted"><input type="checkbox" id="fRes" checked> resources</label>
-      <label class="muted"><input type="checkbox" id="fPages" checked> pages</label>
-      <label class="muted"><input type="checkbox" id="fForce"> force</label>
-      <input id="search" class="grow" type="text" placeholder="filter…" oninput="applyFilter()" style="max-width:220px">
-      <span id="visibleCount" class="count"></span>
-      <span id="selection" class="count">0 selected</span>
-      <button class="primary" id="dlBtn" onclick="download()" disabled>Download</button>
-    </div>
-
-    <div class="tablewrap">
-      <table>
-        <thead><tr>
-          <th style="width:36px"></th><th style="width:70px">#</th>
-          <th>Title</th><th style="width:70px">Type</th><th style="width:70px">Status</th>
-          <th>Files</th>
-        </tr></thead>
-        <tbody id="rows"><tr><td colspan="6" class="empty">Load a course to begin</td></tr></tbody>
-      </table>
-    </div>
-
-    <div class="tablewrap" id="filesView" style="display:none">
-      <table>
-        <thead><tr>
-          <th>Name</th><th style="width:90px">Type</th>
-          <th style="width:100px">Size</th><th style="width:170px">Modified</th>
-        </tr></thead>
-        <tbody id="fileRows"><tr><td colspan="4" class="empty">No files yet</td></tr></tbody>
-      </table>
-    </div>
-
-    <footer>
-      <div class="row" style="margin-bottom:6px">
-        <span id="progressLabel" class="muted">idle</span>
-        <span id="progressCount" class="mono muted">0 / 0</span>
+  <main id="workspace" tabindex="-1">
+    <header class="workspace-header">
+      <div class="title-row">
+        <div>
+          <h1 id="courseName">Downloads</h1>
+          <p class="meta" id="courseSummary" hidden></p>
+        </div>
+        <nav class="view-switch" aria-label="Workspace view">
+          <button id="viewLectures" aria-pressed="true">Lectures</button>
+          <button id="viewFiles" aria-pressed="false">Files</button>
+        </nav>
       </div>
-      <div class="bar"><div id="progressBar"></div></div>
-      <pre class="logs" id="logs"></pre>
+      <form id="courseForm" class="input-row">
+        <input id="courseUrl" type="text" aria-label="Course URL or ID" placeholder="Paste a Udemy course URL or ID" required>
+        <button id="loadCourseBtn" class="primary">Load course</button>
+      </form>
+      <p id="message" class="message" role="status" hidden></p>
+    </header>
+
+    <section id="lectureView" class="workspace-view" aria-label="Lectures">
+      <div class="controls">
+        <fieldset class="type-filters">
+          <legend>Include</legend>
+          <label class="check"><input id="fVideo" type="checkbox" checked> Video</label>
+          <label class="check"><input id="fSrt" type="checkbox" checked> Subtitles</label>
+          <label class="check"><input id="fRes" type="checkbox" checked> Resources</label>
+          <label class="check"><input id="fPages" type="checkbox" checked> Articles</label>
+        </fieldset>
+        <label class="check force"><input id="fForce" type="checkbox"> Re-download</label>
+        <input id="search" type="search" aria-label="Filter lectures" placeholder="Filter lectures">
+      </div>
+      <div class="controls selection-bar">
+        <button id="selectAll" class="quiet">Select visible</button>
+        <button id="clearSelection" class="quiet">Clear</button>
+        <span class="meta" id="visibleCount"></span>
+        <span class="meta selection-count" id="selection">0 selected</span>
+        <button id="resumeBtn" disabled title="Download missing files in this course">Resume</button>
+        <button id="dlBtn" class="primary" disabled>Download selected</button>
+      </div>
+      <div class="tablewrap">
+        <table aria-label="Course lectures">
+          <thead><tr><th class="check-col"><span class="sr-only">Select</span></th><th scope="col">No.</th>
+            <th scope="col">Lecture</th><th scope="col">Type</th><th scope="col">Status</th><th scope="col">Files</th></tr></thead>
+          <tbody id="rows"><tr><td colspan="6" class="empty">Load a course to see its lectures.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="filesView" class="workspace-view" aria-label="Saved files" hidden>
+      <div class="controls">
+        <div class="file-filters" aria-label="File type">
+          <button class="chip on" data-ext="" aria-pressed="true">All</button>
+          <button class="chip" data-ext="mp4" aria-pressed="false">Video</button>
+          <button class="chip" data-ext="subtitle" aria-pressed="false">Subtitles</button>
+          <button class="chip" data-ext="resource" aria-pressed="false">Resources</button>
+          <button class="chip" data-ext="page" aria-pressed="false">Articles</button>
+        </div>
+        <input id="fileSearch" type="search" aria-label="Filter saved files" placeholder="Find a file">
+        <span id="fileCount" class="meta"></span>
+        <button id="refreshFiles">Refresh</button>
+      </div>
+      <div class="tablewrap">
+        <table aria-label="Saved files">
+          <thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Size</th><th scope="col">Modified</th></tr></thead>
+          <tbody id="fileRows"><tr><td colspan="4" class="empty">No files yet.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="activity">
+      <div class="row">
+        <div><h2>Download activity</h2><p id="progressLabel" class="meta" role="status">Ready</p></div>
+        <span id="progressCount" class="meta"></span>
+      </div>
+      <p id="stallNotice" class="stall-notice" role="status" hidden></p>
+      <progress id="progressBar" aria-label="Batch progress" value="0" max="1"></progress>
+      <details><summary>Activity log</summary><pre id="logs"></pre></details>
     </footer>
   </main>
 </div>
 
-<div class="overlay" id="picker">
-  <div class="modal">
-    <header>
-      <button class="ghost" onclick="browse(pickerParent)">↑ Up</button>
-      <input id="pickerPath" class="grow mono" type="text" onkeydown="if(event.key==='Enter')browse(this.value)">
-    </header>
-    <div class="dirs" id="pickerList"></div>
-    <footer>
-      <button class="ghost" onclick="closePicker()">Cancel</button>
-      <button class="primary" onclick="useFolder()">Use this folder</button>
-    </footer>
-  </div>
-</div>
-
-<script>
-const $ = (s) => document.querySelector(s);
-let rows = [], rowsById = new Map(), selected = new Set(), loadedCourse = null;
-let pickerCwd = "", pickerParent = "", lastSessionUser = "";
-let resourceNames = new Map();
-
-async function api(path, body) {
-  const res = await fetch(path, body === undefined ? {} : {
-    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
-  });
-  return res.json();
-}
-
-function pill(state) {
-  const cls = {RUNNING: "p-run", STOPPED: "p-stop", UNKNOWN: "p-unk", IDLE: "p-idle"}[state] || "p-idle";
-  return `<span class="pill ${cls}">${state || "IDLE"}</span>`;
-}
-
-function renderState(s) {
-  if (s.session.user && s.session.user !== lastSessionUser) {
-    lastSessionUser = s.session.user;
-    loadMyCourses();
-  } else if (!s.session.user) {
-    lastSessionUser = "";
-  }
-  $("#user").textContent = s.session.user || "not loaded";
-  $("#sessPill").className = "pill " + (s.session.ok ? "p-run" : "p-stop");
-  $("#sessPill").textContent = s.session.ok ? "OK" : "OFF";
-  $("#base").textContent = s.session.base || "-";
-  if (document.activeElement !== $("#cookiePath")) $("#cookiePath").value = s.session.cookies || "";
-  $("#outPath").textContent = s.output;
-  if (s.course) { loadedCourse = s.course; $("#courseName").textContent = s.course.title; }
-
-  const order = ["api", "cdm", "ffmpeg", "mp4decrypt", "output"];
-  $("#checks").innerHTML = order.map((k) => {
-    const c = s.checks[k] || {state: "UNKNOWN", detail: ""};
-    return `<div class="row"><span class="mono">${k}</span>${pill(c.state)}</div>
-            <div class="mono muted" style="margin:-2px 0 6px;word-break:break-all">${c.detail || ""}</div>`;
-  }).join("");
-
-  const p = s.progress;
-  $("#progressBar").style.width = p.total ? (100 * p.done / p.total) + "%" : "0%";
-  $("#progressCount").textContent = `${p.done} / ${p.total}`;
-  $("#progressLabel").textContent = p.running ? (p.current || "working…") : (p.total ? "finished" : "idle");
-  $("#dlBtn").disabled = p.running || selected.size === 0;
-  const logs = $("#logs");
-  if (logs.dataset.last !== s.logs.join("\n")) {
-    logs.textContent = s.logs.join("\n");
-    logs.dataset.last = s.logs.join("\n");
-    logs.scrollTop = logs.scrollHeight;
-  }
-}
-
-function badge(r) {
-  if (r.kind === "article") return `<span class="badge b-page">PAGE</span>`;
-  return r.drm ? `<span class="badge b-drm">DRM</span>` : `<span class="badge b-plain">PLAIN</span>`;
-}
-
-function statusCell(r) {
-  if (r.status === "ok") return `<span class="s-ok">ok</span>`;
-  if (r.status === "fail") return `<span class="s-fail">fail</span>`;
-  if (r.status) return `<span class="s-work">…</span>`;
-  return `<span class="muted">—</span>`;
-}
-
-function includeKinds() {
-  const out = [];
-  if ($("#fVideo").checked) out.push("video");
-  if ($("#fSrt").checked) out.push("srt");
-  if ($("#fRes").checked) out.push("resources");
-  if ($("#fPages").checked) out.push("pages");
-  return out;
-}
-
-function fileNames(r) {
-  const files = r.files || {};
-  const parts = [];
-  for (const k of includeKinds()) {
-    const names = files[k] || [];
-    if (!names.length) continue;
-    const short = names.slice(0, 2).map((n) => n.length > 20 ? n.slice(0, 18) + "…" : n).join(", ");
-    const more = names.length > 2 ? ` +${names.length - 2}` : "";
-    parts.push(`<span class="mono muted" title="${names.join("\n").replace(/"/g, "&quot;")}">${k}: ${short}${more}</span>`);
-  }
-  return parts.join(" · ") || `<span class="muted">—</span>`;
-}
-
-let openRes = -1;
-
-function filesCell(r, i) {
-  const res = r.resources || [];
-  let html = "";
-  if (res.length) {
-    html += `<button class="resbtn" onclick="toggleRes(event,${i})">Resources ${res.length} ▾</button>`;
-    if (openRes === i) {
-      html += `<div class="resmenu">` + res.map((s) => {
-        const icon = (s.type || "").toLowerCase() === "externallink" ? "↗" : "📎";
-        const label = (s.title || "resource").replace(/</g, "&lt;").replace(/"/g, "&quot;");
-        return `<div class="resitem" title="${label}">${icon}<span>${label}</span></div>`;
-      }).join("") + `</div>`;
-    }
-  }
-  const names = fileNames(r);
-  if (names !== '<span class="muted">—</span>' || !res.length) {
-    html += `<div style="margin-top:3px">${names}</div>`;
-  }
-  return html;
-}
-
-async function toggleRes(ev, i) {
-  ev.stopPropagation();
-  const opening = openRes !== i;
-  openRes = opening ? i : -1;
-  if (opening) {
-    const r = rows[i];
-    const needsNames = (r.resources || []).some((s) => !s.title || /^Resource \d+$/.test(s.title));
-    if (needsNames) {
-      const info = await api(`/api/lectureinfo?id=${encodeURIComponent(r.id)}`);
-      if (info.resources && info.resources.length) {
-        r.resources = info.resources;
-        resourceNames.set(r.id, info.resources);
-        rowsById.set(r.id, r);
-      }
-    }
-  }
-  updateStatuses();
-}
-
-function renderRows() {
-  const body = $("#rows");
-  if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="6" class="empty">${loadedCourse ? "no items" : "Load a course to begin"}</td></tr>`;
-    return;
-  }
-  body.innerHTML = rows.map((r, i) => `
-    <tr data-i="${i}" data-title="${r.title.toLowerCase()}">
-      <td><input type="checkbox" ${selected.has(r.id) ? "checked" : ""} onchange="toggle('${r.id}', this.checked)"></td>
-      <td class="mono muted">${r.label}</td>
-      <td class="t" title="${r.title.replace(/"/g, "&quot;")}">${r.title}</td>
-      <td>${badge(r)}</td>
-      <td class="st">${statusCell(r)}</td>
-      <td class="files">${filesCell(r, i)}</td>
-    </tr>`).join("");
-  $("#cVideos").textContent = rows.filter((r) => r.kind === "video").length;
-  $("#cArticles").textContent = rows.filter((r) => r.kind === "article").length;
-  $("#cDrm").textContent = rows.filter((r) => r.drm).length;
-  $("#selection").textContent = `${selected.size} selected`;
-  applyFilter();
-}
-
-function updateStatuses() {
-  rows.forEach((r, i) => {
-    const tr = document.querySelector(`tr[data-i="${i}"]`);
-    if (!tr || !tr.dataset.i) return;
-    const st = tr.querySelector("td.st"), fl = tr.querySelector("td.files"),
-          cb = tr.querySelector("input[type=checkbox]");
-    if (st) st.innerHTML = statusCell(r);
-    if (fl) fl.innerHTML = filesCell(r, i);
-    if (cb) cb.checked = selected.has(r.id);
-  });
-}
-
-function toggle(id, on) {
-  on ? selected.add(id) : selected.delete(id);
-  $("#selection").textContent = `${selected.size} selected`;
-  $("#dlBtn").disabled = selected.size === 0;
-}
-
-function selectAll(on) {
-  selected.clear();
-  if (on) {
-    document.querySelectorAll("#rows tr").forEach((tr) => {
-      if (tr.style.display !== "none" && tr.dataset.i) selected.add(rows[+tr.dataset.i].id);
-    });
-  }
-  renderRows();
-}
-
-async function loadMyCourses() {
-  const res = await api("/api/mycourses");
-  const list = res.courses || [];
-  const sel = $("#myCourses");
-  sel.innerHTML = `<option value="">— ${list.length ? "pick a course" : "no courses"} —</option>` +
-    list.map((c) => `<option value="${c.id}">${c.paid ? "★ " : ""}${c.title.replace(/</g,"&lt;")}</option>`).join("");
-  $("#progressLabel").textContent = `my learning: ${list.length} course(s)`;
-}
-
-function pickCourse(id) {
-  if (!id) return;
-  $("#courseUrl").value = id;
-  loadCourse();
-}
-
-function rowMatchesKinds(r) {
-  const kinds = includeKinds();
-  if (!kinds.length) return false;
-  const files = r.files || {};
-  return kinds.some((k) => {
-    if (k === "video") return r.kind === "video";
-    if (k === "pages") return r.kind === "article";
-    if (k === "resources") return (r.resources || []).length > 0 || (files.resources || []).length > 0;
-    if (k === "srt") return (files.srt || []).length > 0 || r.kind === "video";
-    return false;
-  });
-}
-
-function applyFilter() {
-  const q = $("#search").value.toLowerCase();
-  let visible = 0;
-  document.querySelectorAll("#rows tr").forEach((tr) => {
-    if (!tr.dataset.i) return;
-    const r = rows[+tr.dataset.i];
-    const match = (!q || (tr.dataset.title || "").includes(q)) && rowMatchesKinds(r);
-    tr.style.display = match ? "" : "none";
-    if (match) visible++;
-  });
-  $("#visibleCount").textContent = `${visible} / ${rows.length} shown`;
-}
-
-async function loadCourse() {
-  const url = $("#courseUrl").value.trim();
-  if (!url) return;
-  $("#progressLabel").textContent = "loading curriculum…";
-  const res = await api("/api/course", {url});
-  if (!res.ok) { $("#progressLabel").textContent = res.error; return; }
-  selected.clear();
-  await loadRows();
-  renderRows();
-}
-
-async function loadRows() {
-  const res = await api("/api/rows");
-  rows = res.rows || [];
-  rows.forEach((r) => {
-    if (resourceNames.has(r.id)) r.resources = resourceNames.get(r.id);
-  });
-  rowsById = new Map(rows.map((r) => [r.id, r]));
-  applyFilter();
-}
-
-async function download() {
-  if (!selected.size) return;
-  const options = {
-    video: $("#fVideo").checked,
-    captions: $("#fSrt").checked,
-    resources: $("#fRes").checked,
-    articles: $("#fPages").checked,
-    force: $("#fForce").checked,
-  };
-  const res = await api("/api/download", {ids: [...selected], options});
-  if (!res.ok) $("#progressLabel").textContent = res.error;
-}
-
-async function setSession() {
-  const path = $("#cookiePath").value.trim();
-  if (!path) return;
-  const res = await api("/api/session", {path});
-  $("#progressLabel").textContent = res.ok ? `session ok: ${res.user}` : res.error;
-}
-
-async function openPicker() {
-  $("#picker").classList.add("on");
-  await browse($("#outPath").textContent);
-}
-
-function closePicker() { $("#picker").classList.remove("on"); }
-
-async function browse(path) {
-  const res = await api("/api/browse?path=" + encodeURIComponent(path));
-  pickerCwd = res.cwd; pickerParent = res.parent || res.cwd;
-  $("#pickerPath").value = res.cwd;
-  $("#pickerList").innerHTML = res.dirs.map((d) => {
-    const name = d.name === ".." ? ".." : d.name;
-    return `<div class="dir" onclick="browse('${d.path.replace(/\\/g, "\\\\")}')">
-              <span>${d.name === ".." ? "⬆" : "📁"}</span><span class="mono">${name}</span></div>`;
-  }).join("");
-}
-
-async function useFolder() {
-  const res = await api("/api/output", {path: pickerCwd});
-  if (res.ok) { $("#outPath").textContent = res.output; closePicker(); }
-}
-
-let view = "lectures", fileExt = "", wasRunning = false;
-
-function setView(v) {
-  view = v;
-  $("#listBar").style.display = v === "lectures" ? "" : "none";
-  $("#filesView").style.display = v === "files" ? "" : "none";
-  $("#fileBar").style.display = v === "files" ? "" : "none";
-  document.querySelector("#rows").closest(".tablewrap").style.display = v === "lectures" ? "" : "none";
-  $("#viewLectures").className = v === "lectures" ? "primary" : "ghost";
-  $("#viewFiles").className = v === "files" ? "primary" : "ghost";
-  if (v === "files") { syncExtFromInclude(); loadFiles(); }
-}
-
-const EXT_FOR_KIND = {video: "mp4", srt: "subtitle", resources: "archive", pages: "page"};
-
-function syncIncludeFromExt(ext) {
-  for (const [id, k] of [["fVideo", "video"], ["fSrt", "srt"],
-                         ["fRes", "resources"], ["fPages", "pages"]]) {
-    $("#" + id).checked = !ext || EXT_FOR_KIND[k] === ext;
-  }
-  renderRows(); applyFilter();
-}
-
-function syncExtFromInclude() {
-  const kinds = includeKinds();
-  fileExt = kinds.length === 1 ? EXT_FOR_KIND[kinds[0]] : "";
-  document.querySelectorAll(".chip[data-ext]").forEach((b) =>
-    b.classList.toggle("on", (b.dataset.ext || "") === fileExt));
-}
-
-function pickExt(btn) {
-  fileExt = btn.dataset.ext || "";
-  document.querySelectorAll(".chip[data-ext]").forEach((b) => b.classList.toggle("on", b === btn));
-  syncIncludeFromExt(fileExt);
-  loadFiles();
-}
-
-function fmtSize(n) {
-  const u = ["B", "KB", "MB", "GB"];
-  let i = 0, v = n;
-  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
-  return v.toFixed(i ? 1 : 0) + " " + u[i];
-}
-
-const FILE_BADGE = {video: "b-video", subtitle: "b-sub", archive: "b-zip",
-                    doc: "b-doc", page: "b-page"};
-
-function renderFiles(files) {
-  const body = $("#fileRows");
-  $("#fileCount").textContent = `${files.length} file(s)`;
-  if (!files.length) {
-    body.innerHTML = `<tr><td colspan="4" class="empty">No matching files</td></tr>`;
-    return;
-  }
-  body.innerHTML = files.map((f) => {
-    const sub = f.rel.includes("\\") || f.rel.includes("/")
-      ? `<div class="muted mono" style="font-size:10px">${f.rel.replace(/\\/g,"/").replace(/\/[^/]+$/,"")}</div>` : "";
-    return `<tr>
-      <td class="fname" title="${f.path.replace(/"/g,"&quot;")}" onclick="openFile('${f.path.replace(/\\/g,"\\\\").replace(/'/g,"\\'")}')">
-        <span class="mono">${f.name}</span>${sub}</td>
-      <td><span class="badge ${FILE_BADGE[f.kind] || "b-plain"}">${f.ext || "file"}</span></td>
-      <td class="mono muted">${fmtSize(f.size)}</td>
-      <td class="mono muted">${new Date(f.mtime * 1000).toLocaleString()}</td>
-    </tr>`;
-  }).join("");
-}
-
-async function loadFiles() {
-  const q = $("#fileSearch").value.trim();
-  const kinds = includeKinds();
-  const ext = kinds.length ? kinds.map((k) => EXT_FOR_KIND[k]).join(",") : "";
-  const res = await api(`/api/files?ext=${encodeURIComponent(ext)}&q=${encodeURIComponent(q)}`);
-  renderFiles(res.files || []);
-}
-
-async function openFile(path) {
-  await api("/api/open", {path});
-}
-
-async function refreshLoop() {
-  try {
-    const s = await api("/api/state");
-    renderState(s);
-    if (view === "lectures" && rows.length) { await loadRows(); updateStatuses(); }
-    if (view === "files" && wasRunning && !s.progress.running) await loadFiles();
-    wasRunning = s.progress.running;
-  } catch (e) {}
-  setTimeout(refreshLoop, 1500);
-}
-
-["fVideo", "fSrt", "fRes", "fPages"].forEach((id) => {
-  $("#" + id).addEventListener("change", () => { renderRows(); applyFilter(); });
-});
-setView("lectures");
-const params0 = new URLSearchParams(location.search);
-if (params0.get("only")) {
-  const only = new Set(params0.get("only").split(","));
-  for (const [id, k] of [["fVideo", "video"], ["fSrt", "srt"],
-                         ["fRes", "resources"], ["fPages", "pages"]]) $("#" + id).checked = only.has(k);
-  syncExtFromInclude();
-}
-if (params0.get("view") === "files") setTimeout(() => setView("files"), 50);
-loadRows().then(() => {
-  if (rows.length) { renderRows(); applyFilter(); }
-  const resId = new URLSearchParams(location.search).get("res");
-  if (resId) {
-    const i = rows.findIndex((r) => r.id === resId);
-    if (i >= 0) toggleRes({stopPropagation() {}}, i);
-  }
-});
-refreshLoop();
-</script>
+<dialog id="picker" aria-labelledby="pickerTitle">
+  <h2 id="pickerTitle">Choose output folder</h2>
+  <form id="pickerForm" class="input-row">
+    <button id="parentFolder" type="button">↑ Up</button>
+    <input id="pickerPath" type="text" aria-label="Folder path">
+    <button>Go</button>
+  </form>
+  <div class="dirs" id="pickerList"></div>
+  <p id="pickerMessage" class="message" role="status" hidden></p>
+  <div class="modal-actions"><button id="closePicker">Cancel</button><button id="useFolder" class="primary">Use this folder</button></div>
+</dialog>
 </body>
 </html>

@@ -100,6 +100,13 @@ npm start
 for `/api/state`, then loads the UI in a native window. It reuses an already-running
 backend if one answers on port 8765, and kills the child it spawned on exit.
 
+In the desktop app, **Resume** queues missing files for the enabled file types.
+**Auto-retry** retries temporary errors twice with 2- and 4-second delays.
+After 30 seconds without transfer progress, the activity panel shows a stall and
+Electron requests a desktop notification. For an unpackaged Windows install, pin
+`electron/node_modules/electron/dist/electron.exe` to Start if Windows does not
+display notifications. See [Electron's Windows notification setup](https://www.electronjs.org/docs/latest/tutorial/notifications#windows).
+
 ### Web app
 
 ```powershell
@@ -201,4 +208,5 @@ Requires Node.js v22+ and `ffmpeg` / `ffprobe` in `PATH`:
 ```powershell
 node tests/unit-test.mjs
 node tests/edge-e2e.mjs
+python -B tests/desktop-download-test.py
 ```

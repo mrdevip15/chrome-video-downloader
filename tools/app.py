@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import threading
 import time
+from uuid import uuid4
 import traceback
 import webbrowser
 from collections import deque
@@ -36,6 +37,9 @@ PROGRESS = Path.home() / ".udemy-cli" / "progress.json"
 DEFAULT_OUTPUT = Path(r"D:\Courses")
 PORT = int(os.environ.get("UDEMY_APP_PORT", "8765"))
 LOCK = threading.RLock()
+STALL_SECONDS = 30
+MAX_RETRIES = 2
+ARTIFACT_OPTIONS = {"video": "video", "srt": "captions", "resources": "resources", "pages": "articles"}
 
 FILE_KINDS = {
     ".mp4": "video", ".m4v": "video", ".webm": "video",
@@ -78,7 +82,11 @@ class App:
         self.checks: dict[str, dict] = {}
         self.progress = {"running": False, "done": 0, "total": 0, "failed": 0, "current": ""}
         self.worker: threading.Thread | None = None
+        self.activity_events: deque[dict] = deque(maxlen=24)
+        self.activity_at: float | None = None
+        self.stalled = False
         self.last_check = 0.0
+        self.health_worker: threading.Thread | None = None
         self.artifacts: dict[str, dict] = {}
         self.artifacts_at = 0.0
         try:
@@ -184,6 +192,15 @@ class App:
         self.checks = checks
         self.last_check = time.time()
 
+    def refresh_health(self) -> None:
+        with LOCK:
+            if self.progress["running"] or time.time() - self.last_check < 20:
+                return
+            if self.health_worker and self.health_worker.is_alive():
+                return
+            self.health_worker = threading.Thread(target=self.check_health, daemon=True)
+            self.health_worker.start()
+
     # ---------------------------------------------------------------- my learning
     def my_courses(self) -> list[dict]:
         if not self.ck:
@@ -208,12 +225,15 @@ class App:
     # ---------------------------------------------------------------- course
     def load_course(self, text: str) -> dict:
         if not self.ck:
-            return {"ok": False, "error": "import cookies first"}
+            return {"ok": False, "error": "Import cookies first"}
+        with LOCK:
+            if self.progress["running"]:
+                return {"ok": False, "error": "Wait for the active download to finish"}
         try:
             slug = cli.lecture_url_from_arg(text)
             course = cli.api_get(f"/courses/{slug}/?fields[course]=id,title,url", self.ck)
             cid = str(course.get("id"))
-            items = cli.fetch_curriculum(cid, self.ck)
+            items = cli.fetch_curriculum(cid, self.ck, compact=True)
             rows: list[dict] = []
             sections: dict[str, int] = {}
             for job in cli.plan(items):
@@ -227,6 +247,8 @@ class App:
                     "id": str(s.get("id") or ""),
                     "title": s.get("title") or s.get("filename") or f'Resource {s.get("id")}',
                     "type": s.get("asset_type") or "File",
+                    "filename": (cli.resource_name(s) if s.get("filename") or s.get("external_url")
+                                 or (s.get("asset_type") or "").lower() == "externallink" else None),
                 } for s in (job["raw"].get("supplementary_assets") or [])]
                 rows.append({
                     "id": str(job["id"]), "section": job["section"],
@@ -234,8 +256,11 @@ class App:
                     "title": job["title"], "kind": kind,
                     "drm": bool(asset.get("course_is_drmed")), "status": "",
                     "resources": resources,
+                    "caption_languages": list(cli.selected_captions(asset)) if "captions" in asset else None,
                 })
             with LOCK:
+                if self.progress["running"]:
+                    return {"ok": False, "error": "Wait for the active download to finish"}
                 self.course = {"id": cid, "title": course.get("title") or cid}
                 self.rows = rows
                 self.by_id = {r["id"]: r for r in rows}
@@ -250,69 +275,115 @@ class App:
 
     # -------------------------------------------------------------- download
     def start_download(self, ids: list[str], options: dict | None = None) -> dict:
-        if self.worker and self.worker.is_alive():
-            return {"ok": False, "error": "download already running"}
-        picked = [self.by_id[i] for i in ids if i in self.by_id]
-        if not picked:
-            return {"ok": False, "error": "nothing selected"}
-        self.worker = threading.Thread(target=self._run, args=(picked, options or {}), daemon=True)
-        self.worker.start()
-        return {"ok": True, "count": len(picked)}
+        opts = options or {}
+        with LOCK:
+            if self.worker and self.worker.is_alive():
+                return {"ok": False, "error": "A download is already running"}
+            candidates = self.by_id if opts.get("resume") else dict.fromkeys(ids)
+            picked = [self.by_id[i] for i in candidates
+                      if i in self.by_id and self.pending_artifacts(self.by_id[i], opts)]
+            if not picked:
+                return {"ok": False, "error": "No missing files for the selected types"
+                        if opts.get("resume") else "No files to download for the selection"}
+            self.progress = {"running": True, "done": 0, "total": len(picked),
+                             "failed": 0, "current": "", "phase": "Preparing"}
+            self.worker = threading.Thread(target=self._run, args=(picked, opts), daemon=True)
+            self.worker.start()
+            return {"ok": True, "count": len(picked)}
+
+    def _heartbeat(self, phase: str | None = None) -> None:
+        with LOCK:
+            self.activity_at = time.monotonic()
+            self.stalled = False
+            if phase:
+                self.progress["phase"] = phase
+
+    def _event(self, kind: str, message: str) -> None:
+        event = {"id": uuid4().hex, "kind": kind, "message": message,
+                 "title": self.progress["current"], "at": time.time()}
+        self.activity_events.append(event)
+        if kind == "stalled":
+            self.progress["last_stall"] = event
+        self.log(message, self.progress["current"])
+
+    def activity(self) -> dict:
+        with LOCK:
+            if (self.activity_at is not None and not self.stalled
+                    and time.monotonic() - self.activity_at >= STALL_SECONDS):
+                self.stalled = True
+                self._event("stalled", f"No download progress for {STALL_SECONDS} seconds")
+            return {"events": list(self.activity_events), "stalled": self.stalled}
+
+    def course_dir(self) -> Path:
+        """Course folder, whether `output` is the download root or the course folder itself."""
+        title = cli.safe_name(self.course["title"], 70)
+        return self.output if self.output.name == title else self.output / title
 
     def _run(self, picked: list[dict], opts: dict) -> None:
-        target = self.output / cli.safe_name(self.course["title"], 70)
+        target = self.course_dir()
         args = SimpleNamespace(cdm=self.cdm, keys=[], mp4decrypt=self.mp4decrypt,
                                ffmpeg="ffmpeg", keep=False)
-        with LOCK:
-            self.progress = {"running": True, "done": 0, "total": len(picked),
-                             "failed": 0, "current": ""}
-        wanted = [k for k, on in (
-            ("video", opts.get("video", True)),
-            ("srt", opts.get("captions", True)),
-            ("resources", opts.get("resources", True)),
-            ("pages", opts.get("articles", True)),
-        ) if on]
-        for index, row in enumerate(picked, start=1):
-            keys = [k for k in wanted
-                    if (k != "video" or row["kind"] == "video")
-                    and (k != "pages" or row["kind"] == "article")]
-            have = self.artifacts_for(row)
-            if keys and all(have.get(k) for k in keys) and not opts.get("force"):
+        retries = MAX_RETRIES if opts.get("auto_retry", True) else 0
+        try:
+            for index, row in enumerate(picked):
                 with LOCK:
-                    row["status"] = "ok"
-                self.log(f"skip {row['title']}: already present")
-                continue
-            with LOCK:
-                self.progress.update(current=row["title"], done=index - 1)
-                row["status"] = "…"
-            job = {"id": row["id"], "title": row["title"], "section": row["section"],
-                   "index": int(row["label"].split(".")[-1]), "course_id": self.course["id"],
-                   "asset_type": "Video" if row["kind"] == "video" else "Article",
-                   "raw": {"id": row["id"]}}
-            try:
-                result = cli.download_lecture(job, self.ck, target, 8, True, opts)
-                if result.get("status") == "drm":
-                    wh.process_job(Path(result["path"]), args)
-                ok = result.get("status") in ("drm", "done", "exists", "ok",
-                                              "page", "extras", "skipped")
+                    self.progress.update(current=row["title"], done=index)
+                    row["status"] = "working"
+                job = {"id": row["id"], "title": row["title"], "section": row["section"],
+                       "index": int(row["label"].split(".")[-1]), "course_id": self.course["id"],
+                       "asset_type": "Video" if row["kind"] == "video" else "Article",
+                       "raw": {"id": row["id"]}}
+                failure = self._download_item(job, target, opts, args, retries)
                 with LOCK:
-                    row["status"] = "ok" if ok else "fail"
-                    if not ok:
+                    self.activity_at = None
+                    self.stalled = False
+                    row["status"] = "fail" if failure else "ok"
+                    if failure:
                         self.progress["failed"] += 1
-                        self.log(f"{row['title']}: {result.get('detail') or result.get('status')}")
+                        self._event("failed", failure)
+        finally:
+            with LOCK:
+                self.activity_at = None
+                self.stalled = False
+                self.progress.update(running=False, done=len(picked), current="", phase="")
+            self._scan_artifacts(force=True)
+            self.log(f"Batch finished: {len(picked) - self.progress['failed']}/{len(picked)} complete")
+
+    def _download_item(self, job, target, opts, args, retries: int) -> str | None:
+        for attempt in range(retries + 1):
+            with LOCK:
+                self.progress.update(attempt=attempt + 1, max_attempts=retries + 1)
+                self._heartbeat("Downloading")
+            try:
+                run_opts = dict(opts, strict=True, on_progress=self._heartbeat)
+                result = cli.download_lecture(job, self.ck, target, 8, True, run_opts)
+                if result.get("status") == "drm":
+                    with LOCK:
+                        self.activity_at = None
+                        self.stalled = False
+                        self.progress["phase"] = "Processing video"
+                    if not wh.process_job(Path(result["path"]), args):
+                        return "Video processing failed"
+                if result.get("status") in ("drm", "done", "exists", "ok", "page", "extras", "skipped"):
+                    return None
+                return f"Download failed: {result.get('detail') or result.get('status')}"
             except Exception as exc:
                 with LOCK:
-                    row["status"] = "fail"
-                    self.progress["failed"] += 1
-                self.log(f"{row['title']}: {exc}")
-        self._scan_artifacts(force=True)
-        with LOCK:
-            self.progress.update(running=False, done=len(picked), current="")
-        self.log(f"batch finished: {len(picked) - self.progress['failed']}/{len(picked)} ok → {target}")
+                    self.activity()
+                    self.activity_at = None
+                    if attempt >= retries or not cli.retryable_error(exc):
+                        return f"Download failed: {exc}"
+                    delay = 2 ** (attempt + 1)
+                    self.stalled = False
+                    self.progress["phase"] = f"Retrying in {delay}s"
+                    self._event("retry", f"Retry {attempt + 1}/{retries} in {delay}s")
+                time.sleep(delay)
+        return "Download failed"
 
     # ------------------------------------------------------------------ views
     def state(self) -> dict:
         with LOCK:
+            activity = self.activity()
             return {
                 "session": {"ok": bool(self.user), "user": self.user, "base": self.base,
                             "cookies": str(self.cookies)},
@@ -321,28 +392,72 @@ class App:
                 "output": str(self.output),
                 "cdm": str(self.cdm),
                 "mp4decrypt": self.mp4decrypt or "",
-                "progress": dict(self.progress),
+                "progress": dict(self.progress, stalled=activity["stalled"]),
                 "logs": list(self.logs)[-12:],
             }
 
-    def artifacts_for(self, row: dict) -> dict:
+    def artifact_location(self, row: dict) -> tuple[Path, str]:
         stem = f'{int(row["label"].split(".")[-1]):02d} - {row["title"]}'
-        folder = self.output / cli.safe_name(self.course["title"], 70) / row["section"]
+        return self.course_dir() / row["section"], stem
+
+    def artifacts_for(self, row: dict) -> dict:
+        folder, stem = self.artifact_location(row)
         found = {"video": [], "srt": [], "resources": [], "pages": []}
+        for suffix, kind, minimum in ((".mp4", "video", 1025), (".html", "pages", 1)):
+            path = folder / f"{stem}{suffix}"
+            if cli.file_ready(path, minimum):
+                found[kind].append(path.name)
         try:
-            for p in folder.glob(f"{cli.safe_name(stem)}.*"):
-                if p.suffix == ".mp4":
-                    found["video"].append(p.name)
-                elif p.suffix in (".srt", ".vtt"):
-                    found["srt"].append(p.name)
-                elif p.suffix == ".html":
-                    found["pages"].append(p.name)
-            extra = folder / f"{cli.safe_name(stem)}.files"
+            for path in folder.iterdir():
+                if path.name.startswith(f"{stem}.") and ".part." not in path.name:
+                    if path.suffix in (".srt", ".vtt") and cli.file_ready(path):
+                        found["srt"].append(path.name)
+            extra = folder / f"{stem}.files"
             if extra.is_dir():
-                found["resources"] = [p.name for p in extra.iterdir() if p.is_file()]
+                found["resources"] = [p.name for p in extra.iterdir()
+                                      if p.suffix != ".part" and cli.file_ready(p)]
         except OSError:
             pass
         return found
+
+    def artifact_states(self, row: dict, files: dict) -> dict:
+        folder, stem = self.artifact_location(row)
+        index = cli.artifact_index(folder, stem)
+        langs = row.get("caption_languages")
+        if langs is None:
+            langs = index.get("captions")
+        caption_ext = ".srt" if cli.WRITE_SRT else ".vtt"
+        captions = None if langs is None else all(f"{stem}.{lang}{caption_ext}" in files["srt"]
+                                                  for lang in langs)
+        indexed = index.get("resources", {})
+        hints = [item.get("filename") for item in row["resources"]]
+        resources = all(
+            (indexed[item["id"]] == "" or indexed[item["id"]] in files["resources"])
+            if item["id"] in indexed else bool(hint and hints.count(hint) == 1 and hint in files["resources"])
+            for item, hint in zip(row["resources"], hints)
+        )
+        return {
+            "video": row["kind"] != "video" or bool(files["video"]),
+            "srt": captions,
+            "resources": resources,
+            "pages": row["kind"] != "article" or index.get("page") is False or bool(files["pages"]),
+        }
+
+    def pending_artifacts(self, row: dict, opts: dict) -> bool:
+        states = self.artifact_states(row, self.artifacts_for(row))
+        for kind, option in ARTIFACT_OPTIONS.items():
+            if not opts.get(option, True):
+                continue
+            if not states[kind]:
+                return True
+            if opts.get("force") and (
+                (kind == "video" and row["kind"] == "video")
+                or (kind == "pages" and row["kind"] == "article")
+                or (kind == "resources" and row["resources"])
+                or (kind == "srt" and row.get("caption_languages") != [])
+            ):
+                return True
+        return False
 
     def _scan_artifacts(self, force: bool = False) -> None:
         if not self.course or (not force and time.time() - self.artifacts_at < 10):
@@ -368,15 +483,23 @@ class App:
         if not root.is_dir():
             return []
         out: list[dict] = []
+        exts = {e.strip() for e in ext.split(",") if e.strip()}
         try:
             for p in root.rglob("*"):
                 if not p.is_file():
                     continue
                 suffix = p.suffix.lower()
-                if suffix in SKIP_SUFFIXES or ".enc." in p.name or p.name.endswith(".dec.mp4"):
+                if (suffix in SKIP_SUFFIXES or ".part." in p.name or ".enc." in p.name
+                        or p.name.endswith(".dec.mp4") or any(
+                            part.endswith(".segments") and part.startswith(".")
+                            for part in p.relative_to(root).parts
+                        )):
                     continue
-                exts = [e.strip() for e in ext.split(",") if e.strip()]
-                if exts and suffix.lstrip(".") not in exts and FILE_KINDS.get(suffix) not in exts:
+                kind = FILE_KINDS.get(suffix, "other")
+                in_resources = "resource" in exts and any(
+                    part.endswith(".files") for part in p.relative_to(root).parts[:-1]
+                )
+                if exts and suffix.lstrip(".") not in exts and kind not in exts and not in_resources:
                     continue
                 if q and q not in p.name.lower():
                     continue
@@ -385,7 +508,7 @@ class App:
                 except OSError:
                     continue
                 out.append({"name": p.name, "rel": str(p.relative_to(root)), "path": str(p),
-                            "ext": suffix.lstrip("."), "kind": FILE_KINDS.get(suffix, "other"),
+                            "ext": suffix.lstrip("."), "kind": kind,
                             "size": st.st_size, "mtime": st.st_mtime})
         except OSError:
             pass
@@ -461,11 +584,25 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "forbidden"}, 403)
             return
         url = urlparse(self.path)
-        if url.path in ("/", "/index.html"):
-            self._send(200, (HERE / "app_ui.html").read_bytes(), "text/html; charset=utf-8")
+        assets = {
+            "/": (HERE / "app_ui.html", "text/html; charset=utf-8"),
+            "/index.html": (HERE / "app_ui.html", "text/html; charset=utf-8"),
+            "/app_ui.css": (HERE / "app_ui.css", "text/css; charset=utf-8"),
+            "/app_ui.js": (HERE / "app_ui.js", "text/javascript; charset=utf-8"),
+            "/app-icon.png": (HERE.parent / "icons" / "icon48.png", "image/png"),
+        }
+        if url.path in assets:
+            file, mime = assets[url.path]
+            self._send(200, file.read_bytes(), mime)
+            return
+        if url.path == "/api/health":
+            self._json({"service": self.server_version})
+            return
+        if url.path == "/api/activity":
+            self._json(APP.activity())
             return
         if url.path == "/api/state":
-            APP.check_health()
+            APP.refresh_health()
             self._json(APP.state())
             return
         if url.path == "/api/rows":
@@ -520,14 +657,22 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             if path == "/api/session":
-                self._json(APP.use_session(data.get("path", "")))
+                with LOCK:
+                    result = ({"ok": False, "error": "Wait for the active download to finish"}
+                              if APP.progress["running"] else APP.use_session(data.get("path", "")))
+                self._json(result)
             elif path == "/api/course":
                 self._json(APP.load_course(data.get("url", "")))
             elif path == "/api/output":
                 target = Path(data.get("path", "")).expanduser()
-                target.mkdir(parents=True, exist_ok=True)
-                APP.output = target
-                APP.save()
+                with LOCK:
+                    if APP.progress["running"]:
+                        self._json({"ok": False, "error": "Wait for the active download to finish"})
+                        return
+                    target.mkdir(parents=True, exist_ok=True)
+                    APP.output = target
+                    APP.artifacts, APP.artifacts_at = {}, 0.0
+                    APP.save()
                 APP.check_health(force=True)
                 self._json({"ok": True, "output": str(target)})
             elif path == "/api/download":
@@ -561,10 +706,11 @@ def main() -> int:
         APP.use_session(str(APP.cookies))
     url = f"http://127.0.0.1:{PORT}"
     print(f"udemy app: {url}")
-    try:
-        webbrowser.open(url)
-    except Exception:
-        pass
+    if not os.environ.get("UDEMY_APP_NO_BROWSER"):
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:
